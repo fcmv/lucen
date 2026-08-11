@@ -13,7 +13,11 @@ is dropped rather than shipped, which is why some optimizations appear under
 A performance item lands with a benchmark showing the win and a cross-backend
 proof that the output is unchanged. A routing change lands only if
 `tests/benchmarks/routing_check.py` still shows the gate selecting the fastest
-backend on every workload.
+backend on every workload, in every regime it measures, and exits zero. A
+non-zero exit includes the script declining to certify its own run: it times
+the machine before and after and refuses to report a conclusion drawn across a
+machine that changed speed underneath it. Run it against the working tree, on
+an otherwise idle machine; it refuses an installed copy of Lucen.
 
 - [Near term](#near-term)
 - [Mid term](#mid-term)

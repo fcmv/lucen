@@ -16,11 +16,10 @@ assumption and under the measured model.
 from __future__ import annotations
 
 import hashlib
-import os
 import statistics
-import sys
 import time
 
+import harness
 from bench import _wl, build_spec, iterable_for
 
 from lucen.execution import dispatch
@@ -68,13 +67,14 @@ def _median(spec, analysis, factory, n, backend):
     run would make sequential look like a process win.
     """
     times, actual = [], "?"
-    for _ in range(REPS):
-        dispatch.reset_runtime_state()
-        env = factory(n)
-        t0 = time.perf_counter()
-        execute(spec, iterable_for(analysis, env), env, force_backend=backend)
-        times.append(time.perf_counter() - t0)
-        actual = _backend_of()
+    with harness.machinery_only():
+        for _ in range(REPS):
+            dispatch.reset_runtime_state()
+            env = factory(n)
+            t0 = time.perf_counter()
+            execute(spec, iterable_for(analysis, env), env, force_backend=backend)
+            times.append(time.perf_counter() - t0)
+            actual = _backend_of()
     return statistics.median(times), actual
 
 
@@ -118,11 +118,13 @@ def _fmt(t: float) -> str:
     return f"{t * 1000:.1f}"
 
 
-def main() -> None:
+def main() -> int:
+    harness.require_repo_lucen()
     config.set_active(config.Config())
+    canary_before = harness.canary()
     print(
-        f"Measured thread scaling  |  cores={os.cpu_count()}  "
-        f"python={sys.version.split()[0]}  median of {REPS}\n"
+        f"Measured thread scaling  |  {harness.describe(harness.environment(), canary_before)}  "
+        f"|  median of {REPS}\n"
     )
 
     for name, src, factory, n in (GIL_RELEASING, GIL_BOUND):
@@ -152,11 +154,14 @@ def main() -> None:
         _legacy(False)
         print()
 
-    dispatch.shutdown()
-    from lucen.execution import process_backend
-
-    process_backend.shutdown()
+    canary_after = harness.canary()
+    harness.shutdown()
+    complaint = harness.drift_verdict(canary_before, canary_after)
+    if complaint:
+        print(f"UNUSABLE RUN: {complaint}")
+        return 2
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
