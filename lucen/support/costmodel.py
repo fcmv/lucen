@@ -39,6 +39,28 @@ SCALING_PROBE_MIN_WORK_NS = 100_000_000
 GIL_THREAD_MIN_FRACTION = 0.5
 
 
+# Standing the pool up costs an interpreter start and a re-import of the program
+# in every worker. Measured at ~470ms for 12 workers on a spawn platform with a
+# light import graph, against a modelled dispatch overhead of ~43ms for the same
+# block, so a first dispatch judged without this term is judged on a tenth of
+# its real cost. The seed under-charges deliberately: the one dispatch that has
+# to use it is the one that cannot have measured anything yet, and a seed set
+# too high declines a block that would have won. It is replaced by the measured
+# figure as soon as this process has stood a pool up once.
+SPAWN_WARMUP_BASE_NS = 120_000_000
+SPAWN_WARMUP_PER_WORKER_NS = 20_000_000
+# Fork copies page tables instead of starting interpreters. Not measurable on a
+# spawn platform, so this stays an estimate until the CI matrix confirms it.
+FORK_WARMUP_BASE_NS = 3_000_000
+FORK_WARMUP_PER_WORKER_NS = 1_000_000
+
+
+def warmup_seed_ns(workers: int, spawn: bool) -> float:
+    if spawn:
+        return SPAWN_WARMUP_BASE_NS + SPAWN_WARMUP_PER_WORKER_NS * max(workers, 1)
+    return FORK_WARMUP_BASE_NS + FORK_WARMUP_PER_WORKER_NS * max(workers, 1)
+
+
 def overhead_ns(chunks: int, elements: int, thread: bool) -> float:
     if thread:
         return chunks * THREAD_DISPATCH_NS + elements * COMMIT_PER_ELEMENT_NS

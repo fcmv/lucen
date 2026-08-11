@@ -353,8 +353,9 @@ def _execute(spec, iterable, env, module_globals, force_backend, stats):
             backend = "thread"
             stats["promoted_to_thread"] = True
         remaining = plan.n - probed_end
-        if not _profitable(spec, t_ns, remaining, workers, len(bounds), backend, fraction):
-            _handle_unprofitable(spec, t_ns, gate)
+        warmup = _warmup_charge(backend, workers, _prior_runs(spec))
+        if not _profitable(spec, t_ns, remaining, workers, len(bounds), backend, fraction, warmup):
+            _handle_unprofitable(spec, t_ns, gate, warmup)
             if probe_record is not None:
                 _commit_records(spec, plan, [probe_record], env, module_globals, gate)
             return _run_twin(spec, plan, env, module_globals, stats, start=probed_end)
@@ -890,6 +891,31 @@ def _measure_fraction(spec, plan, env, module_globals, gate, t_ns: float) -> Opt
     return fraction
 
 
+def _prior_runs(spec) -> int:
+    with _stats_lock:
+        agg = _stats.get(spec.key)
+        return agg["runs"] if agg else 0
+
+
+# The pool is built by the first dispatch that needs it, so that dispatch pays
+# every worker's interpreter start and re-import; a later block finds the pool
+# standing and pays nothing. Hence a conditional charge rather than a constant in
+# the overhead model - and an amortised one, because the pool outlives the
+# execution that builds it. Charging one execution the whole cost declines the
+# block, which means the pool is never built, which means the next execution is
+# charged again: a block that would repay the pool in three runs would never get
+# to the third. Dividing by the runs seen so far lets a hot block cross over
+# while a block that runs once is still told the truth.
+def _warmup_charge(backend: str, workers: int, prior_runs: int) -> float:
+    if backend != "process":
+        return 0.0
+    from lucen.execution import process_backend
+
+    if process_backend.pool_is_up():
+        return 0.0
+    return process_backend.warmup_ns(workers) / (prior_runs + 1)
+
+
 def _profitable(
     spec,
     t_ns: float,
@@ -898,6 +924,7 @@ def _profitable(
     n_chunks: int,
     backend: str,
     fraction: Optional[float] = None,
+    warmup: float = 0.0,
 ) -> bool:
     if remaining <= 0:
         return False
@@ -910,20 +937,23 @@ def _profitable(
     if backend == "process":
         fraction = None
     gain = t_ns * remaining * costmodel.scaling_factor(workers, fraction)
-    overhead = costmodel.overhead_ns(n_chunks, remaining, thread=(backend == "thread"))
+    overhead = costmodel.overhead_ns(n_chunks, remaining, thread=(backend == "thread")) + warmup
     return gain > overhead * min_gain
 
 
-def _handle_unprofitable(spec, t_ns: Optional[float], gate=None) -> None:
+def _handle_unprofitable(spec, t_ns: Optional[float], gate=None, warmup: float = 0.0) -> None:
     if t_ns is None:
         message = (
             "statically predicted to lose to dispatch overhead; ran "
             "SEQUENTIAL (calibrate=false overrides, spec 5.17)"
         )
     else:
+        # naming the pool separately matters: without it the same block looks
+        # like it changed its mind for no reason once a pool is standing
+        pool = f", including ~{warmup / 1e6:.0f} ms to start the process pool" if warmup else ""
         message = (
             f"measured ~{t_ns:.0f} ns/iteration loses to dispatch "
-            "overhead; ran SEQUENTIAL (calibrate=false overrides, spec 5.17)"
+            f"overhead{pool}; ran SEQUENTIAL (calibrate=false overrides, spec 5.17)"
         )
     if (
         _strict_requests_hard(spec.clauses.get("strict"), "unprofitable")

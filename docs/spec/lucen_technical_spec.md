@@ -709,6 +709,18 @@ Two estimators and a memo, invisible to output.
   0 needs no private slab and no commit copy. Reductions keep the
   chunk-function probe (their twin is functional, not in-place). This removes
   the probe's double-write on the case that most often ends up sequential.
+- **Pool warm-up:** `O(k)` prices a dispatch into a pool that already exists.
+  The dispatch that builds one also pays an interpreter start and a re-import of
+  the program in every worker, which on a spawn platform is an order of
+  magnitude more than the rest of the overhead put together. A PROCESS decision
+  taken while no pool is standing therefore carries that build cost as well:
+  measured once this process has built a pool, seeded from the start method
+  before that, and zero as soon as a pool exists. The charge is divided by the
+  number of executions the block has already had, because the pool outlives the
+  execution that builds it -- charging one execution the whole cost would
+  decline the block, leaving the pool unbuilt and the next execution charged
+  again, so a block that repays the pool in a few runs would never reach them. A
+  recycle (§7) drops the pool and re-arms the charge at the measured figure.
 - **Calibration memo:** per block, `t` and the decision are memoized;
   subsequent calls skip the probe while the memo is fresh, refreshing on a call
   count or on an iteration-count regime change.

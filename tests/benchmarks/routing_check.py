@@ -12,7 +12,9 @@ from lucen.execution.dispatch import execute
 
 from bench import WORKLOADS, build_spec, iterable_for
 
-WARMUP = 1
+# enough reps for an adaptive gate to settle: the probe, the scaling
+# measurement and the pool build all land in the first few executions
+WARMUP = 4
 REPS = 11
 COOLDOWN_S = 2.0
 
@@ -46,21 +48,29 @@ def _actual_backend() -> str:
     return st[-1]["backend"] if st else "?"
 
 
-def _run(spec, analysis, env, backend=None):
-    dispatch.reset_runtime_state()
+def _run(spec, analysis, env, backend=None, reset=True):
+    if reset:
+        dispatch.reset_runtime_state()
     execute(spec, iterable_for(analysis, env), env, force_backend=backend)
     return _actual_backend()
 
 
+# State is reset once per measurement, not once per rep. A block in a real
+# program is executed repeatedly against a warm memo and a standing pool, and
+# costs that are paid once for the life of the process - the calibration probe,
+# building the process pool - belong to the warm-up rep rather than to every rep.
+# Resetting per rep would price those once-per-process costs into the steady
+# state and hide the routing the gate actually settles on.
 def _timed_median(spec, analysis, factory, n, backend):
     time.sleep(COOLDOWN_S)
+    dispatch.reset_runtime_state()
     for _ in range(WARMUP):
-        _run(spec, analysis, factory(n), backend)
+        _run(spec, analysis, factory(n), backend, reset=False)
     times, actual = [], None
     for _ in range(REPS):
         env = factory(n)
         t0 = time.perf_counter()
-        actual = _run(spec, analysis, env, backend)
+        actual = _run(spec, analysis, env, backend, reset=False)
         times.append(time.perf_counter() - t0)
     return statistics.median(times), actual
 

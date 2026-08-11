@@ -120,6 +120,15 @@ loop has always carried: the parallel result is bit-identical to plain Python.
   keeps the previous projection, results are unchanged on every path, and the
   routing check still selects the fastest backend on every benchmark workload.
   See [ADR 0015](docs/adr/0015-thread-scaling-is-measured-not-assumed.md).
+- The profitability gate charges for building the process pool when no pool is
+  standing. A dispatch that has to start a worker interpreter per core and
+  re-import the program in each one was previously judged as though the workers
+  already existed, which on a spawn platform understated its cost by roughly ten
+  times. The charge is measured after this process has built a pool once, seeded
+  from the start method before that, amortized over the executions a block has
+  already had, and zero once a pool exists. A block that runs once no longer
+  routes to processes it cannot pay for; a block that runs repeatedly reaches
+  the same routing it had before, a few executions later.
 
 ## [1.1.1] - 2026-08-04
 

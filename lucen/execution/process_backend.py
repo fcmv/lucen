@@ -16,6 +16,7 @@ from concurrent.futures.process import BrokenProcessPool
 from typing import Any, Dict, List, Optional, Tuple
 
 from lucen.execution.runtime import SKIP
+from lucen.support import costmodel
 from lucen.support.errors import (
     MidRunSerializationError,
     ParallelTimeoutError,
@@ -25,16 +26,57 @@ from lucen.support.errors import (
 
 _pool: Optional[ProcessPoolExecutor] = None
 _pool_lock = threading.Lock()
+_warmup_ns: Optional[float] = None
+
+_WARM_PING_S = 0.01
 
 
 def _ensure_pool(workers: int) -> ProcessPoolExecutor:
-    global _pool
+    global _pool, _warmup_ns
     with _pool_lock:
         if _pool is None:
             size = min(workers, os.cpu_count() or 4)
+            t0 = time.perf_counter_ns()
             _pool = ProcessPoolExecutor(max_workers=size)
+            _warm(_pool, size)
+            _warmup_ns = max(float(time.perf_counter_ns() - t0) - _WARM_PING_S * 1e9, 0.0)
             atexit.register(shutdown)
         return _pool
+
+
+# The executor starts no worker until work arrives, so the cost of standing it
+# up is only visible by putting work in it. The ping occupies each worker long
+# enough that the next submit has to start another rather than reuse an idle
+# one; its own duration is subtracted from what the pool is charged for.
+def _warm(pool: ProcessPoolExecutor, size: int) -> None:
+    try:
+        wait([pool.submit(time.sleep, _WARM_PING_S) for _ in range(size)])
+    except Exception:  # noqa: BLE001 - a pool that cannot warm will fail loudly at dispatch
+        pass
+
+
+def pool_is_up() -> bool:
+    return _pool is not None
+
+
+def warmup_ns(workers: int) -> float:
+    """What the next dispatch pays if it has to stand the pool up.
+
+    Measured once this process has built a pool, seeded from the start method
+    before that. A recycle drops the pool but keeps the measurement, so the
+    dispatch that rebuilds it is charged what the last build actually cost.
+    """
+    if _warmup_ns is not None:
+        return _warmup_ns
+    spawn = _start_method() == "spawn"
+    return costmodel.warmup_seed_ns(min(workers, os.cpu_count() or 4), spawn)
+
+
+def _start_method() -> str:
+    method = multiprocessing.get_start_method(allow_none=True)
+    if method is None:
+        return "spawn" if sys.platform in ("win32", "darwin") else "fork"
+    return method
 
 
 def shutdown() -> None:
@@ -59,10 +101,7 @@ _spawn_safety: Dict[str, Tuple[bool, str]] = {}
 # spawn re-imports the entry module in every worker; an unguarded script
 # would re-run its top-level work there
 def _spawn_entry_safe() -> Tuple[bool, str]:
-    method = multiprocessing.get_start_method(allow_none=True)
-    if method is None:
-        method = "spawn" if sys.platform in ("win32", "darwin") else "fork"
-    if method != "spawn":
+    if _start_method() != "spawn":
         return True, ""
     main = sys.modules.get("__main__")
     path = getattr(main, "__file__", None)
