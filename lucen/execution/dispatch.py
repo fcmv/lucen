@@ -46,11 +46,16 @@ _pool_lock = threading.Lock()
 _memo_lock = threading.Lock()
 _stats_lock = threading.Lock()
 _memo: Dict[Tuple[str, int], Tuple[float, int, int]] = {}
+# (fraction, uses, measured): a directly probed fraction is authoritative and
+# never expires; one inferred from a finished dispatch does, so a block that
+# was judged unscalable on a noisy sample is retried rather than pinned.
+_scaling: Dict[Tuple[str, int], Tuple[float, int, bool]] = {}
 _collected: Dict[Tuple[str, int], List[Tuple[int, BaseException]]] = {}
 _stats: Dict[Tuple[str, int], Dict[str, Any]] = {}
 
 _MEMO_MAX_USES = 64
 _MEMO_REGIME_FACTOR = 10
+_SCALING_MAX_USES = 64
 
 
 def free_threaded() -> bool:
@@ -99,6 +104,7 @@ def get_block_stats() -> Dict[Tuple[str, int], Dict[str, Any]]:
 
 def reset_runtime_state() -> None:
     _memo.clear()
+    _scaling.clear()
     _collected.clear()
     _stats.clear()
 
@@ -177,6 +183,7 @@ def _zero_stats(runs: int) -> Dict[str, Any]:
         "duration_ns": 0,
         "fallback_runs": 0,
         "interrupted_runs": 0,
+        "promoted_to_thread": False,
     }
 
 
@@ -204,6 +211,7 @@ def _merge_stats(key, local) -> None:
             agg[k] += local[k]
         agg["workers"] = max(agg["workers"], local["workers"])
         agg["backend"] = local["backend"] or agg["backend"]
+        agg["promoted_to_thread"] = agg["promoted_to_thread"] or local["promoted_to_thread"]
         if local["probe_ns"] is not None:
             agg["probe_ns"] = local["probe_ns"]
 
@@ -299,6 +307,8 @@ def _execute(spec, iterable, env, module_globals, force_backend, stats):
     # its slab in probe_record, a twin probe wrote env in place
     probe_record: Optional[_Record] = None
     probed_end = 0
+    t_ns: Optional[float] = None
+    fraction: Optional[float] = None
     mode = _calibrate_mode(spec)
     if spec.static_unprofitable and mode != "false":
         _handle_unprofitable(spec, None, gate)
@@ -318,6 +328,9 @@ def _execute(spec, iterable, env, module_globals, force_backend, stats):
             if probe_record is not None and probe_record.error is not None:
                 _commit_records(spec, plan, [probe_record], env, module_globals, gate)
                 raise probe_record.error
+        fraction = _scaling_lookup(spec)
+        if fraction is None and _scaling_probe_ok(spec):
+            fraction = _measure_fraction(spec, plan, env, module_globals, gate, t_ns)
         if (
             force_backend is None
             and backend == "process"
@@ -326,8 +339,21 @@ def _execute(spec, iterable, env, module_globals, force_backend, stats):
             and t_ns >= costmodel.FT_THREAD_MIN_NS
         ):
             backend = "thread"
+        # A body that measurably yields the GIL scales on threads without paying
+        # for a pickled round trip, which the shape-based routing (ADR 0013)
+        # cannot see. Only a measurement promotes; an unmeasured body keeps the
+        # process path it was routed to.
+        elif (
+            force_backend is None
+            and backend == "process"
+            and _explicit_backend(spec) is None
+            and fraction is not None
+            and fraction >= costmodel.GIL_THREAD_MIN_FRACTION
+        ):
+            backend = "thread"
+            stats["promoted_to_thread"] = True
         remaining = plan.n - probed_end
-        if not _profitable(spec, t_ns, remaining, workers, len(bounds), backend):
+        if not _profitable(spec, t_ns, remaining, workers, len(bounds), backend, fraction):
             _handle_unprofitable(spec, t_ns, gate)
             if probe_record is not None:
                 _commit_records(spec, plan, [probe_record], env, module_globals, gate)
@@ -360,6 +386,10 @@ def _execute(spec, iterable, env, module_globals, force_backend, stats):
             return _run_twin(spec, plan, env, module_globals, stats, start=probed_end)
 
     rest = bounds[1:] if probed_end else bounds
+    dispatched = plan.n - probed_end
+    # a dispatch that also stands the pool up is timing the pool, not the body
+    pool_warm = _pool is not None
+    wall_start = time.perf_counter_ns()
     try:
         records, first_error = _run_chunk_set(
             spec, plan, rest, env, module_globals, gate, workers, backend, deadline, stats
@@ -370,6 +400,13 @@ def _execute(spec, iterable, env, module_globals, force_backend, stats):
         if probe_record is not None:
             _commit_records(spec, plan, [probe_record], env, module_globals, gate)
         return _run_twin(spec, plan, env, module_globals, stats, start=probed_end)
+    # What the dispatch actually achieved is the cheapest scaling measurement
+    # there is, and it is the only one available for a body the slice probe may
+    # not re-run (an in-place mutation, a reduction).
+    wall = time.perf_counter_ns() - wall_start
+    if backend == "thread" and pool_warm and first_error is None and t_ns is not None and wall > 0:
+        observed = costmodel.parallel_fraction((t_ns * dispatched) / wall, workers)
+        _scaling_store(spec, observed, measured=False)
     if probe_record is not None:
         records = [probe_record] + records
     return _join(spec, plan, records, first_error, env, module_globals, gate, stats)
@@ -744,8 +781,123 @@ def _memo_lookup(spec, n: int) -> Optional[float]:
         return t_ns
 
 
+# Re-running a slice of the body is observable unless the body is a dense map
+# whose writes land in a throwaway slab: no reduction to double-count, no
+# in-place mutation to repeat, and a purity proof that was never waived.
+def _scaling_probe_ok(spec) -> bool:
+    artifact = spec.artifact
+    return (
+        artifact.dense
+        and not artifact.reductions
+        and not artifact.inplace_mutation
+        and not artifact.collect_errors
+        and not artifact.per_task_deadline
+        and not artifact.progress_per_task
+        and not artifact.early_exit
+        and all(p.kind != "dict" for p in artifact.slabs)
+        and "trust" not in spec.clauses
+        and not spec.trusted_names
+    )
+
+
+def _scaling_lookup(spec) -> Optional[float]:
+    with _memo_lock:
+        entry = _scaling.get(spec.key)
+        if entry is None:
+            return None
+        fraction, uses, measured = entry
+        if measured:
+            return fraction
+        if uses >= _SCALING_MAX_USES:
+            del _scaling[spec.key]
+            return None
+        _scaling[spec.key] = (fraction, uses + 1, False)
+        return fraction
+
+
+def _scaling_store(spec, fraction: float, measured: bool) -> None:
+    with _memo_lock:
+        entry = _scaling.get(spec.key)
+        if entry is not None and entry[2] and not measured:
+            return
+        if entry is not None and not entry[2] and not measured:
+            # smooth the inferred estimate: one dispatch carries scheduler noise
+            fraction = (entry[0] + fraction) / 2.0
+        _scaling[spec.key] = (fraction, 0, measured)
+
+
+def _warm_two(pool) -> None:
+    """Force two worker threads to exist before anything is timed.
+
+    A pool starts its threads on demand, so the first of the two probe chunks
+    would otherwise be charged for spawning the thread that runs the second.
+    """
+    barrier = threading.Barrier(3, timeout=1.0)
+    for _ in range(2):
+        pool.submit(barrier.wait)
+    try:
+        barrier.wait()
+    except threading.BrokenBarrierError:  # a saturated pool is not worth waiting on
+        barrier.abort()
+
+
+def _measure_fraction(spec, plan, env, module_globals, gate, t_ns: float) -> Optional[float]:
+    """Time a slice of the body on one worker and again on two.
+
+    The slice is sized so its serial run dwarfs the two dispatches it is
+    compared against, and both runs write into records that are discarded, so
+    the measurement costs duplicated work and changes nothing.
+    """
+    if t_ns * plan.n < costmodel.SCALING_PROBE_MIN_WORK_NS:
+        return None
+    width = int(max(costmodel.SCALING_PROBE_TARGET_NS // max(t_ns, 1.0), 4))
+    width = min(width, plan.n // 2)
+    # the slice has to dwarf the two dispatches it is timed against, or the
+    # measurement reports the pool rather than the body
+    if width < 4 or width * t_ns < costmodel.SCALING_PROBE_MIN_SLICE_NS:
+        return None
+    chunk_fn, _ = spec.fns()
+
+    def run(a: int, b: int) -> None:
+        record = _new_record(spec, plan, 0, a, b)
+        args = _chunk_args(spec, plan, record, env, module_globals, gate, None)
+        with nested_guard.dispatch_scope():
+            chunk_fn(*args)
+
+    half = width // 2
+    parallel: Optional[int] = None
+    try:
+        pool = _ensure_pool(max(2, os.cpu_count() or 4))
+        _warm_two(pool)
+        t0 = time.perf_counter_ns()
+        run(0, width)
+        serial = time.perf_counter_ns() - t0
+        # best of two: one sample of a two-thread run is mostly scheduler luck
+        for _ in range(2):
+            t0 = time.perf_counter_ns()
+            futures = [pool.submit(run, 0, half), pool.submit(run, half, width)]
+            wait(futures)
+            elapsed = time.perf_counter_ns() - t0
+            if any(f.exception() is not None for f in futures):
+                return None
+            parallel = elapsed if parallel is None else min(parallel, elapsed)
+    except BaseException:  # noqa: BLE001 - a raising body is not a scaling question
+        return None
+    if not parallel or parallel <= 0:
+        return None
+    fraction = costmodel.parallel_fraction(serial / parallel, 2)
+    _scaling_store(spec, fraction, measured=True)
+    return fraction
+
+
 def _profitable(
-    spec, t_ns: float, remaining: int, workers: int, n_chunks: int, backend: str
+    spec,
+    t_ns: float,
+    remaining: int,
+    workers: int,
+    n_chunks: int,
+    backend: str,
+    fraction: Optional[float] = None,
 ) -> bool:
     if remaining <= 0:
         return False
@@ -753,7 +905,11 @@ def _profitable(
     calibrate = spec.clauses.get("calibrate")
     if calibrate is not None and calibrate.kind == "call":
         min_gain = float(calibrate.value.kwargs["min_gain"].value)
-    gain = t_ns * remaining * (1.0 - 1.0 / max(workers, 2))
+    # a process worker owns its interpreter, so the GIL share measured on
+    # threads says nothing about how it scales
+    if backend == "process":
+        fraction = None
+    gain = t_ns * remaining * costmodel.scaling_factor(workers, fraction)
     overhead = costmodel.overhead_ns(n_chunks, remaining, thread=(backend == "thread"))
     return gain > overhead * min_gain
 

@@ -1,0 +1,86 @@
+# 0015. Thread scaling is measured, not assumed
+
+## Context
+
+The profitability gate projected a block's parallel gain as
+`per_iteration_cost x iterations x (1 - 1/workers)`, the same expression for
+both backends. That expression assumes every worker removes its share of the
+serial time, which is true of a process worker and true of a thread only for
+the part of the body that runs outside the GIL. Nothing in the source says how
+large that part is: the same statement is a pure-Python multiply in one program
+and a `hashlib` call over a megabyte in the next.
+
+Two failures followed from the assumption, in opposite directions.
+
+A block the shape rules pin to the thread backend ([0013](0013-interpreter-independent-routing.md)) --
+an in-place mutation, a side effect through a reference -- was projected to
+scale with the worker count even when its body never yielded the GIL. The gate
+called it profitable, the dispatch bought nothing, and the block paid the
+overhead for a speedup of one.
+
+A dense map whose body spends its time in a C call that releases the GIL was
+routed to the process backend on shape, because it writes a slab. Threads would
+have run it with no marshalling at all. The break-even body cost differs by
+roughly twenty times between the two overhead models, so a map in that band
+was declined as unprofitable on the process model and ran sequentially, while
+the thread path would have cleared the bar comfortably.
+
+Both are the same missing quantity, and it is not derivable from the source.
+
+## Decision
+
+Measure the share of the body that runs outside the GIL, and let the gain term
+carry an Amdahl factor at the measured fraction rather than a free-scaling
+assumption. An unmeasured body keeps the old expression, so absent a
+measurement nothing changes.
+
+The fraction comes from whichever of two sources is available.
+
+A **slice probe** times a slice of the body on one worker and again split
+across two, and derives the fraction from the observed two-worker speedup. It
+re-runs the body, so it is confined to the case where re-running is provably
+unobservable: a dense map, no reduction to double-count, no in-place mutation
+to repeat, no error collection, and a purity proof that was never waived by a
+trust clause. Both runs write into records that are discarded. The slice is
+sized to take a few milliseconds so it dwarfs the two dispatches it is timed
+against, and the block must be large enough that the duplicated work is a small
+share of it.
+
+An **observation** of a finished thread dispatch -- the projected serial time
+over the wall time it actually took -- costs nothing and is available for every
+shape, including the ones the slice probe may not re-run. It arrives one
+execution later than the probe, and it carries the dispatch overhead inside it,
+so it is the more conservative of the two. A measurement outranks an
+observation, and an observation expires after a bounded number of uses, so a
+block judged unscalable on a noisy sample is retried rather than pinned.
+
+A measured fraction also promotes a process-routed block to threads on a GIL
+build, mirroring the free-threaded promotion 0013 already defines. Only a
+measurement promotes; an explicit or forced `backend=` never does.
+
+The fraction is not applied to the process backend at all. A process worker
+owns its interpreter, so a GIL share measured on threads says nothing about how
+it scales.
+
+## Consequences
+
+- The routing invariant holds: on the benchmark matrix the gate still selects
+  the fastest backend on every workload, with every backend bit-identical.
+- A GIL-releasing dense map is promoted rather than declined. On the validation
+  workload (sha256 over 64 KiB blocks) the gate moved from process at 450 ms to
+  thread at 42 ms, against 138 ms sequential.
+- A GIL-bound by-reference block stops parallelising once it has been observed
+  not to scale, returning the dispatch overhead it was spending for nothing:
+  109 ms to 80 ms on the validation workload.
+- Routing can now differ between the first execution of a block and the second,
+  because the observation only exists after a dispatch has finished. Output does
+  not: every backend is bit-identical, which is what makes an adaptive gate
+  admissible in the first place.
+- A block that qualifies for the slice probe pays for duplicated work once. The
+  floors are set so that cost is a small share of a block big enough to be worth
+  measuring, and the result is memoised for the life of the process.
+- The prescreen in the selector still costs every block on the process model,
+  including blocks the shape rules pin to threads. That is a separate deviation
+  from 0013 and is not addressed here.
+
+Spec: technical specification sections 5.17, 16.3.

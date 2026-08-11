@@ -1,0 +1,257 @@
+"""Measured thread scaling: the gain term, the probe guard, and the promotion.
+
+The model used to assume a body scales with the worker count. These cover the
+measurement that replaces the assumption (spec 5.17, ADR 0015): what it is
+allowed to measure, what it does with the answer, and that a promoted block is
+still bit-identical.
+"""
+
+from __future__ import annotations
+
+import ast
+import copy
+
+import pytest
+
+from lucen.analysis.rewriter import analyze_source
+from lucen.analysis.scanner import scan_source
+from lucen.analysis.selector import select
+from lucen.codegen import generate
+from lucen.execution import dispatch
+from lucen.execution.dispatch import execute, make_spec
+from lucen.support import config, costmodel
+from lucen.support.errors import ErrorsMode, clear_fallback_report, set_errors_mode
+
+
+@pytest.fixture(autouse=True)
+def _clean_state():
+    set_errors_mode(ErrorsMode.REPORT)
+    clear_fallback_report()
+    dispatch.reset_runtime_state()
+    config.set_active(config.Config())
+    yield
+    clear_fallback_report()
+    dispatch.reset_runtime_state()
+    config.set_active(config.Config())
+
+
+class Cell:
+    __slots__ = ("v",)
+
+    def __init__(self, v: float):
+        self.v = v
+
+
+def block(body_lines, header="for i in range(len(xs)):", clauses=""):
+    suffix = f" {clauses}" if clauses else ""
+    body = "\n".join("    " + line for line in body_lines)
+    return f"# LUCEN START{suffix}\n{header}\n{body}\n# LUCEN END\n"
+
+
+def build(src: str):
+    scan = scan_source(src, "t.py")
+    analysis = analyze_source(src, scan, "t.py")[0]
+    decision = select(analysis, workers=8)
+    artifact = generate(analysis, decision, "t.py")
+    assert artifact is not None
+    return analysis, make_spec(analysis, decision, artifact)
+
+
+def run(spec, analysis, env, backend=None):
+    env = copy.deepcopy(env)
+    iterable = eval(ast.unparse(analysis.for_node.iter), dict(env))
+    execute(spec, iterable, env, force_backend=backend)
+    return env
+
+
+def dense_map():
+    return build(block(["ys[i] = big(xs[i])"]))
+
+
+# --- the gain term -----------------------------------------------------------
+
+
+@pytest.mark.parametrize("workers", [2, 4, 8, 64])
+def test_unmeasured_body_keeps_the_free_scaling_assumption(workers):
+    assert costmodel.scaling_factor(workers, None) == 1.0 - 1.0 / workers
+    assert costmodel.scaling_factor(workers, 1.0) == pytest.approx(1.0 - 1.0 / workers)
+
+
+@pytest.mark.parametrize("workers", [2, 8, 64])
+def test_a_body_that_never_yields_projects_no_gain(workers):
+    assert costmodel.scaling_factor(workers, 0.0) == 0.0
+
+
+def test_scaling_factor_is_monotone_in_the_measured_fraction():
+    factors = [costmodel.scaling_factor(8, f / 10.0) for f in range(11)]
+    assert factors == sorted(factors)
+
+
+@pytest.mark.parametrize("workers", [2, 4, 12])
+def test_parallel_fraction_inverts_the_amdahl_speedup(workers):
+    for fraction in (0.0, 0.25, 0.5, 0.9, 1.0):
+        speedup = 1.0 / ((1.0 - fraction) + fraction / workers)
+        assert costmodel.parallel_fraction(speedup, workers) == pytest.approx(fraction)
+
+
+def test_parallel_fraction_clamps_impossible_speedups():
+    assert costmodel.parallel_fraction(0.2, 8) == 0.0
+    assert costmodel.parallel_fraction(99.0, 8) == pytest.approx(1.0)
+
+
+def test_process_gain_ignores_a_thread_measurement():
+    # Each process worker owns its interpreter, so a GIL share measured on
+    # threads says nothing about how the process path scales.
+    _, spec = dense_map()
+    assert dispatch._profitable(spec, 50_000.0, 100_000, 8, 16, "process", 0.0)
+
+
+# --- what the probe is allowed to re-run -------------------------------------
+
+
+def test_probe_accepts_a_dense_map():
+    _, spec = dense_map()
+    assert dispatch._scaling_probe_ok(spec)
+
+
+@pytest.mark.parametrize(
+    "src",
+    [
+        block(["total += xs[i]"]),
+        block(["xs[i] = xs[i] * 2"]),
+        block(["ys[i] = big(xs[i])"], clauses="trust=callables"),
+        block(["ys[i] = big(xs[i])"], clauses="on_error=collect"),
+    ],
+    ids=["reduction", "in-place", "trusted", "collects-errors"],
+)
+def test_probe_refuses_anything_it_cannot_re_run(src):
+    _, spec = build(src)
+    assert not dispatch._scaling_probe_ok(spec)
+
+
+def test_probe_declines_a_block_too_small_to_pay_for_it(monkeypatch):
+    analysis, spec = dense_map()
+    n = 64
+    env = {"xs": list(range(n)), "ys": [0] * n, "big": lambda v: v + 1}
+    plan = dispatch._plan_domain(spec.artifact, range(n))
+    gate = dispatch.preflight.check(spec, env, None)
+    # total work well under the floor: the slice would cost more than the block
+    assert dispatch._measure_fraction(spec, plan, env, None, gate, 100.0) is None
+
+
+# --- the store ---------------------------------------------------------------
+
+
+def test_a_measurement_outranks_an_observation():
+    _, spec = dense_map()
+    dispatch._scaling_store(spec, 0.9, measured=True)
+    dispatch._scaling_store(spec, 0.0, measured=False)
+    assert dispatch._scaling_lookup(spec) == 0.9
+
+
+def test_repeated_observations_are_smoothed():
+    _, spec = dense_map()
+    dispatch._scaling_store(spec, 1.0, measured=False)
+    dispatch._scaling_store(spec, 0.0, measured=False)
+    assert dispatch._scaling_lookup(spec) == pytest.approx(0.5)
+
+
+def test_an_observation_expires_so_a_block_is_retried():
+    _, spec = dense_map()
+    dispatch._scaling[spec.key] = (0.0, dispatch._SCALING_MAX_USES, False)
+    assert dispatch._scaling_lookup(spec) is None
+    assert spec.key not in dispatch._scaling
+
+
+def test_a_measurement_never_expires():
+    _, spec = dense_map()
+    dispatch._scaling[spec.key] = (0.8, dispatch._SCALING_MAX_USES * 2, True)
+    assert dispatch._scaling_lookup(spec) == 0.8
+
+
+# --- routing -----------------------------------------------------------------
+
+
+def _seed(spec, n, fraction, t_ns=20_000.0, measured=True):
+    dispatch._memo[spec.key] = (t_ns, n, 0)
+    dispatch._scaling[spec.key] = (fraction, 0, measured)
+
+
+def test_a_measurably_scaling_map_is_promoted_to_thread(monkeypatch):
+    monkeypatch.setattr(dispatch, "free_threaded", lambda: False)
+    analysis, spec = dense_map()
+    n = 2000
+    _seed(spec, n, 0.9)
+    env = {"xs": list(range(n)), "ys": [0] * n, "big": lambda v: v * 2 + 1}
+    got = run(spec, analysis, env)
+    assert got["ys"] == [v * 2 + 1 for v in range(n)]
+    stats = dispatch.get_block_stats()[spec.key]
+    assert stats["backend"] == "thread"
+    assert stats["promoted_to_thread"]
+
+
+def test_a_gil_bound_map_keeps_the_process_path(monkeypatch):
+    monkeypatch.setattr(dispatch, "free_threaded", lambda: False)
+    analysis, spec = dense_map()
+    n = 2000
+    _seed(spec, n, 0.1)
+    env = {"xs": list(range(n)), "ys": [0] * n, "big": lambda v: v * 2 + 1}
+    got = run(spec, analysis, env)
+    assert got["ys"] == [v * 2 + 1 for v in range(n)]
+    assert dispatch.get_block_stats()[spec.key]["backend"] == "process"
+
+
+def test_an_unmeasured_map_keeps_the_process_path(monkeypatch):
+    # Only a measurement promotes. Absent one the shape decides, as before.
+    monkeypatch.setattr(dispatch, "free_threaded", lambda: False)
+    monkeypatch.setattr(dispatch, "_measure_fraction", lambda *a, **k: None)
+    analysis, spec = dense_map()
+    n = 2000
+    dispatch._memo[spec.key] = (20_000.0, n, 0)
+    env = {"xs": list(range(n)), "ys": [0] * n, "big": lambda v: v * 2 + 1}
+    run(spec, analysis, env)
+    assert dispatch.get_block_stats()[spec.key]["backend"] == "process"
+
+
+def test_an_explicit_process_backend_is_never_promoted(monkeypatch):
+    monkeypatch.setattr(dispatch, "free_threaded", lambda: False)
+    analysis, spec = build(block(["ys[i] = big(xs[i])"], clauses="backend=process"))
+    n = 2000
+    _seed(spec, n, 1.0)
+    env = {"xs": list(range(n)), "ys": [0] * n, "big": lambda v: v * 2 + 1}
+    run(spec, analysis, env)
+    assert dispatch.get_block_stats()[spec.key]["backend"] == "process"
+
+
+def test_a_forced_process_backend_is_never_promoted(monkeypatch):
+    monkeypatch.setattr(dispatch, "free_threaded", lambda: False)
+    analysis, spec = dense_map()
+    n = 2000
+    _seed(spec, n, 1.0)
+    env = {"xs": list(range(n)), "ys": [0] * n, "big": lambda v: v * 2 + 1}
+    run(spec, analysis, env, backend="process")
+    assert dispatch.get_block_stats()[spec.key]["backend"] == "process"
+
+
+def test_a_thread_block_that_does_not_scale_stops_parallelising(monkeypatch):
+    # The shape pins this one to THREAD, so the only question the gate can ask
+    # is thread against sequential - and a body that holds the GIL loses it.
+    monkeypatch.setattr(dispatch, "free_threaded", lambda: False)
+    analysis, spec = build(
+        block(["cells[i].v = cells[i].v * 2.0 + 1.0"], header="for i in range(len(cells)):")
+    )
+    assert dispatch._pick_backend(spec) == "thread"
+    n = 4000
+    env = {"cells": [Cell(float(v)) for v in range(n)]}
+    expected = [v * 2.0 + 1.0 for v in range(n)]
+
+    dispatch._memo[spec.key] = (2_000.0, n, 0)
+    assert [c.v for c in run(spec, analysis, env)["cells"]] == expected
+    assert dispatch.get_block_stats()[spec.key]["parallel_runs"] == 1
+
+    dispatch.reset_runtime_state()
+    _seed(spec, n, 0.0, t_ns=2_000.0, measured=False)
+    assert [c.v for c in run(spec, analysis, env)["cells"]] == expected
+    stats = dispatch.get_block_stats()[spec.key]
+    assert stats["parallel_runs"] == 0
+    assert stats["sequential_runs"] == 1

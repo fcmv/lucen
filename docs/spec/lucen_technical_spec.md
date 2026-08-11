@@ -687,11 +687,23 @@ Two estimators and a memo, invisible to output.
 - **Runtime probe:** chunk 0 is measured. Let `t` be measured per-iteration
   cost, `R` the remaining iterations, `W` workers, `O(k)` the dispatch and
   commit overhead for `k` chunks: dispatch the rest iff
-  `t * R * (1 - 1/W) > O(chunks(R))`, else finish sequentially and report
+  `t * R * S(W) > O(chunks(R))`, else finish sequentially and report
   `PARALLEL_UNPROFITABLE`. The cost model costs the backend the interpreter
   will actually use (§5.6.1), weighing per-element pickle overhead on a GIL
   build so light million-element loops stay sequential while CPU-bound work
   routes to PROCESS.
+- **Scaling term `S(W)`:** the share of serial time `W` workers remove. For
+  PROCESS, and for any body whose scaling is unmeasured, it is `1 - 1/W`. For a
+  THREAD dispatch with a measured parallel fraction `p` it is Amdahl's law at
+  that fraction, `1 - ((1-p) + p/W)`, so a body that never yields the GIL
+  projects no gain however many workers are dispatched. `p` comes from a slice
+  of the body timed on one worker and again on two, which is confined to blocks
+  where re-running the slice is unobservable (a dense map, no reduction, no
+  in-place mutation, no waived purity proof, results discarded), or, for any
+  other shape, from the realized speedup of a finished THREAD dispatch. A
+  measured `p` also promotes a PROCESS-routed block to THREAD on a GIL build,
+  mirroring the free-threaded promotion in §5.6.1; an explicit `backend=` is
+  never promoted (ADR 0015).
 - **Twin-probe for pure maps.** A pure map (list slabs, no reductions) is
   probed on the sequential twin itself, which writes output in place, so chunk
   0 needs no private slab and no commit copy. Reductions keep the

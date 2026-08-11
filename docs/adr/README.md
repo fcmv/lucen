@@ -22,6 +22,7 @@ Format: Context, Decision, Consequences, one page maximum.
 - [0011](0011-thread-timeouts-are-cooperative.md) thread timeouts are cooperative
 - [0013](0013-interpreter-independent-routing.md) backend routing is interpreter-independent
 - [0014](0014-native-orchestration-by-reference.md) native orchestration folds by reference
+- [0015](0015-thread-scaling-is-measured-not-assumed.md) thread scaling is measured, not assumed
 
 ## Superseded
 

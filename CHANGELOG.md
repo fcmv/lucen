@@ -110,6 +110,17 @@ loop has always carried: the parallel result is bit-identical to plain Python.
 
 - `pyo3` 0.29.0 to 0.29.1 (#8).
 
+### Changed
+
+- The profitability gate measures how much of a loop body runs outside the GIL
+  instead of assuming a body scales with the worker count. A dense map whose
+  body releases the GIL is promoted from the process backend to threads on a
+  GIL build, and a block that is pinned to threads by its shape stops
+  parallelizing once it has been observed not to scale. An unmeasured body
+  keeps the previous projection, results are unchanged on every path, and the
+  routing check still selects the fastest backend on every benchmark workload.
+  See [ADR 0015](docs/adr/0015-thread-scaling-is-measured-not-assumed.md).
+
 ## [1.1.1] - 2026-08-04
 
 ### Fixed
