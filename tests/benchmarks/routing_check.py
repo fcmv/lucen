@@ -26,9 +26,15 @@ BACKENDS = ("sequential", "thread", "process")
 
 
 def _one_run(spec, analysis, factory, n, backend):
+    """One execution. A forced backend bypasses the gate; `None` is the gate."""
+
     def run() -> str:
         env = factory(n)
-        execute(spec, iterable_for(analysis, env), env, force_backend=backend)
+        if backend is None:
+            execute(spec, iterable_for(analysis, env), env)
+        else:
+            with harness.machinery_only():
+                execute(spec, iterable_for(analysis, env), env, force_backend=backend)
         return harness.backend_used()
 
     return run
@@ -50,35 +56,40 @@ def _correctness(spec, analysis, src, factory, n):
 
 
 def _routing_row(spec, analysis, factory, n, regime, reps):
-    """Forced backends measure the machinery; the gate measures the decision."""
-    by_actual = {}
+    """Forced backends measure the machinery; the gate measures the decision.
+
+    All four are interleaved in one measurement so the machine treats them
+    alike, and compared on their fastest sample rather than their median.
+    """
+    runs = {b: _one_run(spec, analysis, factory, n, b) for b in BACKENDS}
+    runs["gate"] = _one_run(spec, analysis, factory, n, None)
+    samples = harness.measure_interleaved(runs, regime=regime, reps=reps)
+
     flags = set()
+    by_actual = {}
     for backend in BACKENDS:
-        with harness.machinery_only():
-            sample = harness.measure(
-                _one_run(spec, analysis, factory, n, backend), regime=regime, reps=reps
-            )
+        sample = samples[backend]
         actual = sample.settled_backend
-        if actual not in by_actual or sample.median < by_actual[actual].median:
+        if actual not in by_actual or sample.fastest < by_actual[actual].fastest:
             by_actual[actual] = sample
         if sample.noisy:
             flags.add(f"{backend} spread {sample.spread:.1f}x")
 
-    gate = harness.measure(_one_run(spec, analysis, factory, n, None), regime=regime, reps=reps)
+    gate = samples["gate"]
     if gate.noisy:
         flags.add(f"gate spread {gate.spread:.1f}x")
     if not gate.stable:
         flags.add("gate changed backend mid-measurement")
 
-    fastest = min(by_actual, key=lambda b: by_actual[b].median)
+    fastest = min(by_actual, key=lambda b: by_actual[b].fastest)
     return by_actual, fastest, gate, sorted(flags)
 
 
 def _gap(by_actual, fastest, gate) -> float:
     """How much slower the gate's choice is than the fastest backend."""
     picked = by_actual.get(gate.settled_backend)
-    picked_ms = picked.median if picked else gate.median
-    return picked_ms / by_actual[fastest].median
+    picked_ms = picked.fastest if picked else gate.fastest
+    return picked_ms / by_actual[fastest].fastest
 
 
 def _matched(by_actual, fastest, gate) -> bool:
@@ -122,7 +133,7 @@ def _print_routing(regime, rows) -> None:
     for name, by_actual, fastest, gate, _ in rows:
 
         def cell(backend, measured=by_actual):
-            return f"{measured[backend].median * 1000:.1f}" if backend in measured else "  -"
+            return f"{measured[backend].fastest * 1000:.1f}" if backend in measured else "  -"
 
         print(
             _row(
@@ -151,8 +162,8 @@ def _print_verdict(regime, rows) -> bool:
         print(f"### Mismatches in the {regime} regime\n")
         for name, by_actual, fastest, gate, _ in mismatches:
             picked = by_actual.get(gate.settled_backend)
-            picked_ms = (picked.median if picked else gate.median) * 1000
-            fastest_ms = by_actual[fastest].median * 1000
+            picked_ms = (picked.fastest if picked else gate.fastest) * 1000
+            fastest_ms = by_actual[fastest].fastest * 1000
             print(
                 f"  {name}: gate picked {gate.settled_backend} ({picked_ms:.1f} ms), "
                 f"fastest is {fastest} ({fastest_ms:.1f} ms), "

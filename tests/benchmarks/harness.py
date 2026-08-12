@@ -170,6 +170,48 @@ def measure(
     return sample
 
 
+def measure_interleaved(
+    runs: Dict[str, Callable[[], str]],
+    *,
+    regime: str,
+    reps: int = 11,
+    warmup: int = 4,
+    cool_s: float = 2.0,
+    gap_s: float = 0.1,
+) -> Dict[str, Sample]:
+    """Time several alternatives against each other, one rep of each in turn.
+
+    Measuring every rep of A and then every rep of B compares A's conditions
+    against B's. On a machine whose clock moves under it - thermal throttling,
+    a boost ramp after the cooldown - that difference lands entirely inside the
+    comparison, and the alternative measured while the machine was fastest
+    wins. Interleaving puts them under the same conditions rep by rep.
+
+    Compare these on `Sample.fastest` rather than `median`: the fastest sample
+    is the one taken when the machine interfered least, and it is the only
+    statistic here that a drifting clock cannot inflate.
+    """
+    if regime not in (COLD, STEADY):
+        raise ValueError(f"unknown regime {regime!r}")
+    time.sleep(cool_s)
+    samples = {label: Sample() for label in runs}
+    if regime == STEADY:
+        _reset(cold=False)
+        for _ in range(warmup):
+            for run in runs.values():
+                run()
+    for _ in range(reps):
+        for label, run in runs.items():
+            if regime == COLD:
+                _reset(cold=True)
+            time.sleep(gap_s)
+            t0 = time.perf_counter()
+            backend = run()
+            samples[label].times.append(time.perf_counter() - t0)
+            samples[label].backends.append(backend)
+    return samples
+
+
 @contextmanager
 def machinery_only() -> Iterator[None]:
     """Run with the profitability gate disabled.
