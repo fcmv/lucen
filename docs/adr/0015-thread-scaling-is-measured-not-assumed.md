@@ -58,9 +58,18 @@ A measured fraction also promotes a process-routed block to threads on a GIL
 build, mirroring the free-threaded promotion 0013 already defines. Only a
 measurement promotes; an explicit or forced `backend=` never does.
 
-The fraction is not applied to the process backend at all. A process worker
-owns its interpreter, so a GIL share measured on threads says nothing about how
-it scales.
+The store is keyed by block *and backend*. The two scale for unrelated reasons
+-- a thread on how much of the body leaves the GIL, a process on how many of
+the workers are cores that can run one at full speed -- so neither measurement
+is allowed to answer for the other, and the slice probe, which splits the body
+across two threads, only ever writes a thread fraction. A process dispatch has
+no probe: its fraction comes solely from what finished dispatches achieved.
+
+That matters because `W` is a worker count, not a count of cores that can each
+run one at full speed. On the development machine `os.cpu_count()` reports 12
+against 8 physical cores, and a measured process dispatch reached 5.78x where
+`1 - 1/12` implies 10.46x. Nothing inside the process predicts that number, so
+it has to be observed.
 
 ## Consequences
 

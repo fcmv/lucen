@@ -129,6 +129,13 @@ loop has always carried: the parallel result is bit-identical to plain Python.
   already had, and zero once a pool exists. A block that runs once no longer
   routes to processes it cannot pay for; a block that runs repeatedly reaches
   the same routing it had before, a few executions later.
+- The gate no longer assumes a process dispatch removes `1 - 1/W` of a block's
+  serial time, where `W` counts the pool's workers. On a hybrid or SMT part
+  those are not all cores that run one at full speed: a measured dispatch
+  reached 5.78x where the assumption implies 10.46x. A process dispatch now
+  carries its own measured scaling, held separately from the thread
+  measurement, since neither predicts the other. A single-worker pool is also
+  no longer credited with removing half the serial time.
 
 ## [1.1.1] - 2026-08-04
 

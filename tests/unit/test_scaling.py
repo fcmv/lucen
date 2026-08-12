@@ -99,11 +99,30 @@ def test_parallel_fraction_clamps_impossible_speedups():
     assert costmodel.parallel_fraction(99.0, 8) == pytest.approx(1.0)
 
 
-def test_process_gain_ignores_a_thread_measurement():
-    # Each process worker owns its interpreter, so a GIL share measured on
-    # threads says nothing about how the process path scales.
+def test_a_thread_measurement_does_not_reach_the_process_path():
+    # The two backends scale for unrelated reasons, so the store is keyed by
+    # backend and a thread measurement is simply not found under "process".
     _, spec = dense_map()
-    assert dispatch._profitable(spec, 50_000.0, 100_000, 8, 16, "process", 0.0)
+    dispatch._scaling_store(spec, "thread", 0.0, measured=True)
+    assert dispatch._scaling_lookup(spec, "thread") == 0.0
+    assert dispatch._scaling_lookup(spec, "process") is None
+
+
+def test_a_process_measurement_is_honoured_once_it_exists():
+    # What a process dispatch cannot reach is 1 - 1/W of the serial time when W
+    # counts logical processors on a hybrid or SMT part. Measured, it says so.
+    _, spec = dense_map()
+    assert dispatch._profitable(spec, 50_000.0, 100_000, 12, 24, "process", None)
+    assert not dispatch._profitable(spec, 50_000.0, 100_000, 12, 24, "process", 0.0)
+
+
+@pytest.mark.parametrize("workers", [1, 2, 12])
+def test_a_single_worker_pool_removes_nothing(workers):
+    # A pool of one runs its chunks one after another. The old floor of
+    # max(workers, 2) credited it with removing half the serial time.
+    expected = 0.0 if workers == 1 else 1.0 - 1.0 / workers
+    assert costmodel.scaling_factor(workers, None) == pytest.approx(expected)
+    assert costmodel.parallel_fraction(2.0, 1) == 0.0
 
 
 # --- what the probe is allowed to re-run -------------------------------------
@@ -142,39 +161,50 @@ def test_probe_declines_a_block_too_small_to_pay_for_it(monkeypatch):
 # --- the store ---------------------------------------------------------------
 
 
-def test_a_measurement_outranks_an_observation():
+@pytest.mark.parametrize("backend", ["thread", "process"])
+def test_a_measurement_outranks_an_observation(backend):
     _, spec = dense_map()
-    dispatch._scaling_store(spec, 0.9, measured=True)
-    dispatch._scaling_store(spec, 0.0, measured=False)
-    assert dispatch._scaling_lookup(spec) == 0.9
+    dispatch._scaling_store(spec, backend, 0.9, measured=True)
+    dispatch._scaling_store(spec, backend, 0.0, measured=False)
+    assert dispatch._scaling_lookup(spec, backend) == 0.9
 
 
-def test_repeated_observations_are_smoothed():
+@pytest.mark.parametrize("backend", ["thread", "process"])
+def test_repeated_observations_are_smoothed(backend):
     _, spec = dense_map()
-    dispatch._scaling_store(spec, 1.0, measured=False)
-    dispatch._scaling_store(spec, 0.0, measured=False)
-    assert dispatch._scaling_lookup(spec) == pytest.approx(0.5)
+    dispatch._scaling_store(spec, backend, 1.0, measured=False)
+    dispatch._scaling_store(spec, backend, 0.0, measured=False)
+    assert dispatch._scaling_lookup(spec, backend) == pytest.approx(0.5)
+
+
+def test_the_two_backends_do_not_share_a_slot():
+    _, spec = dense_map()
+    dispatch._scaling_store(spec, "thread", 0.1, measured=False)
+    dispatch._scaling_store(spec, "process", 0.9, measured=False)
+    assert dispatch._scaling_lookup(spec, "thread") == 0.1
+    assert dispatch._scaling_lookup(spec, "process") == 0.9
 
 
 def test_an_observation_expires_so_a_block_is_retried():
     _, spec = dense_map()
-    dispatch._scaling[spec.key] = (0.0, dispatch._SCALING_MAX_USES, False)
-    assert dispatch._scaling_lookup(spec) is None
-    assert spec.key not in dispatch._scaling
+    key = (spec.key, "process")
+    dispatch._scaling[key] = (0.0, dispatch._SCALING_MAX_USES, False)
+    assert dispatch._scaling_lookup(spec, "process") is None
+    assert key not in dispatch._scaling
 
 
 def test_a_measurement_never_expires():
     _, spec = dense_map()
-    dispatch._scaling[spec.key] = (0.8, dispatch._SCALING_MAX_USES * 2, True)
-    assert dispatch._scaling_lookup(spec) == 0.8
+    dispatch._scaling[(spec.key, "thread")] = (0.8, dispatch._SCALING_MAX_USES * 2, True)
+    assert dispatch._scaling_lookup(spec, "thread") == 0.8
 
 
 # --- routing -----------------------------------------------------------------
 
 
-def _seed(spec, n, fraction, t_ns=20_000.0, measured=True):
+def _seed(spec, n, fraction, t_ns=20_000.0, measured=True, backend="thread"):
     dispatch._memo[spec.key] = (t_ns, n, 0)
-    dispatch._scaling[spec.key] = (fraction, 0, measured)
+    dispatch._scaling[(spec.key, backend)] = (fraction, 0, measured)
 
 
 def test_a_measurably_scaling_map_is_promoted_to_thread(monkeypatch):

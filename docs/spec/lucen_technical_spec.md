@@ -692,18 +692,23 @@ Two estimators and a memo, invisible to output.
   will actually use (§5.6.1), weighing per-element pickle overhead on a GIL
   build so light million-element loops stay sequential while CPU-bound work
   routes to PROCESS.
-- **Scaling term `S(W)`:** the share of serial time `W` workers remove. For
-  PROCESS, and for any body whose scaling is unmeasured, it is `1 - 1/W`. For a
-  THREAD dispatch with a measured parallel fraction `p` it is Amdahl's law at
-  that fraction, `1 - ((1-p) + p/W)`, so a body that never yields the GIL
-  projects no gain however many workers are dispatched. `p` comes from a slice
-  of the body timed on one worker and again on two, which is confined to blocks
-  where re-running the slice is unobservable (a dense map, no reduction, no
-  in-place mutation, no waived purity proof, results discarded), or, for any
-  other shape, from the realized speedup of a finished THREAD dispatch. A
-  measured `p` also promotes a PROCESS-routed block to THREAD on a GIL build,
-  mirroring the free-threaded promotion in §5.6.1; an explicit `backend=` is
-  never promoted (ADR 0015).
+- **Scaling term `S(W)`:** the share of serial time `W` workers remove. Absent
+  a measurement it is `1 - 1/W`, which assumes every worker is a core that runs
+  one at full speed; `W` comes from the pool size, so on a hybrid or SMT part
+  that assumption is optimistic. With a measured parallel fraction `p` it is
+  Amdahl's law at that fraction, `1 - ((1-p) + p/W)`, so a body that never
+  yields the GIL projects no gain however many workers are dispatched, and a
+  pool of one projects none at all. `p` is held per block *and backend*: a
+  THREAD fraction and a PROCESS fraction never substitute for each other. A
+  THREAD fraction comes from a slice of the body timed on one worker and again
+  on two -- confined to blocks where re-running the slice is unobservable (a
+  dense map, no reduction, no in-place mutation, no waived purity proof,
+  results discarded) -- or from the realized speedup of a finished THREAD
+  dispatch. A PROCESS fraction comes only from a finished PROCESS dispatch,
+  since nothing measurable in the parent predicts how many workers the host can
+  really run at once. A measured THREAD fraction also promotes a PROCESS-routed
+  block to THREAD on a GIL build, mirroring the free-threaded promotion in
+  §5.6.1; an explicit `backend=` is never promoted (ADR 0015).
 - **Twin-probe for pure maps.** A pure map (list slabs, no reductions) is
   probed on the sequential twin itself, which writes output in place, so chunk
   0 needs no private slab and no commit copy. Reductions keep the

@@ -69,7 +69,9 @@ def overhead_ns(chunks: int, elements: int, thread: bool) -> float:
 
 def parallel_fraction(speedup: float, workers: int) -> float:
     """The Amdahl parallel fraction implied by an observed speedup."""
-    w = max(workers, 2)
+    w = max(workers, 1)
+    if w < 2:
+        return 0.0
     s = min(max(speedup, 1.0), float(w))
     return (w * (s - 1.0)) / (s * (w - 1.0))
 
@@ -81,8 +83,12 @@ def scaling_factor(workers: int, fraction: Optional[float]) -> float:
     made. A measured one is held to Amdahl's law at its measured fraction, so a
     body that never yields the GIL projects no gain at all rather than the
     worker count.
+
+    `workers` is a count of workers, not of cores that can each run one at full
+    speed. On a hybrid or SMT part it is routinely the larger number, which is
+    why an unmeasured body is optimistic here and a measured one is not.
     """
-    w = max(workers, 2)
+    w = max(workers, 1)
     if fraction is None:
         return 1.0 - 1.0 / w
     speedup = 1.0 / ((1.0 - fraction) + fraction / w)
