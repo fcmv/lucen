@@ -4,6 +4,20 @@ import pytest
 
 _GRAALPY = sys.implementation.name == "graalpy"
 
+
+# The gate charges a PROCESS decision for building the pool when none is
+# standing (spec 5.17). That charge is large enough to decide a small block on
+# its own, so whether a routing test passed depended on whether some earlier
+# test in the session happened to leave a pool up - the suite passed as a whole
+# and the same files failed when run alone. Unit tests get a free pool build by
+# default; the tests that are about the charge set it themselves.
+@pytest.fixture(autouse=True)
+def _free_pool_warmup(monkeypatch):
+    from lucen.execution import process_backend
+
+    monkeypatch.setattr(process_backend, "_warmup_ns", 0.0)
+
+
 # These tests assert CPython implementation details (bytecode shape via `dis`,
 # the CPython-tuned cost-model probe, the buffer fast path), not the bit-identity
 # guarantee that the rest of the suite still checks on GraalPy. GraalPy is a
