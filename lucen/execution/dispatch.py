@@ -49,10 +49,21 @@ _memo: Dict[Tuple[str, int], Tuple[float, int, int]] = {}
 # Keyed by (block, backend): the two backends scale for unrelated reasons - a
 # thread on how much of the body leaves the GIL, a process on how many of the
 # workers are cores that can run one at full speed - so neither measurement
-# says anything about the other. The value is (fraction, uses, measured): a
-# directly probed fraction is authoritative and never expires; one inferred
-# from a finished dispatch does, so a block judged unscalable on a noisy sample
-# is retried rather than pinned.
+# says anything about the other.
+#
+# The value is (fraction, uses, measured). Neither kind is permanent, because
+# neither can be verified after the fact: a probe cannot know the machine was
+# quiet while it ran, and an entry that never expires turns one bad sample into
+# a block that is sequential for the life of the process. Both expire; the
+# probe just gets a longer budget, having cost real work to obtain.
+#
+# A finished dispatch supersedes a probe rather than deferring to it. The probe
+# splits a slice across two workers and extrapolates to the pool size, and that
+# extrapolation is measurably optimistic - the same free-scaling assumption
+# this machinery exists to remove, one level down. An observation is taken at
+# the worker count the block actually runs on, so once one exists it is the
+# better evidence and the probe has served its purpose, which was to decide the
+# first dispatch before any observation could exist.
 _scaling: Dict[Tuple[Tuple[str, int], str], Tuple[float, int, bool]] = {}
 _collected: Dict[Tuple[str, int], List[Tuple[int, BaseException]]] = {}
 _stats: Dict[Tuple[str, int], Dict[str, Any]] = {}
@@ -60,6 +71,12 @@ _stats: Dict[Tuple[str, int], Dict[str, Any]] = {}
 _MEMO_MAX_USES = 64
 _MEMO_REGIME_FACTOR = 10
 _SCALING_MAX_USES = 64
+_PROBE_MAX_USES = 256
+
+# One slice probe at a time per process. Two running together each time the
+# other's threads as if they were the body's own poor scaling, and the answer
+# they agree on is that neither body scales.
+_probe_lock = threading.Lock()
 
 
 def free_threaded() -> bool:
@@ -818,12 +835,11 @@ def _scaling_lookup(spec, backend: str) -> Optional[float]:
         if entry is None:
             return None
         fraction, uses, measured = entry
-        if measured:
-            return fraction
-        if uses >= _SCALING_MAX_USES:
+        budget = _PROBE_MAX_USES if measured else _SCALING_MAX_USES
+        if uses >= budget:
             del _scaling[key]
             return None
-        _scaling[key] = (fraction, uses + 1, False)
+        _scaling[key] = (fraction, uses + 1, measured)
         return fraction
 
 
@@ -831,8 +847,6 @@ def _scaling_store(spec, backend: str, fraction: float, measured: bool) -> None:
     key = (spec.key, backend)
     with _memo_lock:
         entry = _scaling.get(key)
-        if entry is not None and entry[2] and not measured:
-            return
         if entry is not None and not entry[2] and not measured:
             # smooth the inferred estimate: one dispatch carries scheduler noise
             fraction = (entry[0] + fraction) / 2.0
@@ -879,6 +893,12 @@ def _measure_fraction(spec, plan, env, module_globals, gate, t_ns: float) -> Opt
 
     half = width // 2
     parallel: Optional[int] = None
+    # A probe running beside another probe times the other one's threads and
+    # reads it as this body failing to scale. Skip rather than queue: the block
+    # is no worse off than before it asked, and the observation path still
+    # answers for it once a dispatch finishes.
+    if not _probe_lock.acquire(blocking=False):
+        return None
     try:
         pool = _ensure_pool(max(2, os.cpu_count() or 4))
         _warm_two(pool)
@@ -896,9 +916,19 @@ def _measure_fraction(spec, plan, env, module_globals, gate, t_ns: float) -> Opt
             parallel = elapsed if parallel is None else min(parallel, elapsed)
     except BaseException:  # noqa: BLE001 - a raising body is not a scaling question
         return None
+    finally:
+        _probe_lock.release()
     if not parallel or parallel <= 0:
         return None
-    fraction = costmodel.parallel_fraction(serial / parallel, 2)
+    speedup = serial / parallel
+    # The slice is sized so its serial run dwarfs the two dispatches it is timed
+    # against, so even a body that never yields the GIL comes back at roughly
+    # 1.0. A reading far below that is not this body refusing to scale, it is
+    # something else on the machine, and recording it would pin the block on
+    # evidence about an unrelated process.
+    if speedup < costmodel.SCALING_MIN_CREDIBLE_SPEEDUP:
+        return None
+    fraction = costmodel.parallel_fraction(speedup, 2)
     _scaling_store(spec, "thread", fraction, measured=True)
     return fraction
 

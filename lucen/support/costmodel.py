@@ -37,6 +37,11 @@ SCALING_PROBE_TARGET_NS = 4_000_000
 SCALING_PROBE_MIN_SLICE_NS = 2_000_000
 SCALING_PROBE_MIN_WORK_NS = 100_000_000
 GIL_THREAD_MIN_FRACTION = 0.5
+# A two-worker run of the same work cannot honestly come back much slower than
+# running it on one: the slice is sized so the dispatch it pays for is a couple
+# of percent of it. Below this the machine had other tenants, and the reading
+# describes them rather than the body.
+SCALING_MIN_CREDIBLE_SPEEDUP = 0.8
 
 
 # Standing the pool up costs an interpreter start and a re-import of the program

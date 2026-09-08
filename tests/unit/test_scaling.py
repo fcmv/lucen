@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import time
 
 import pytest
 
@@ -162,11 +163,15 @@ def test_probe_declines_a_block_too_small_to_pay_for_it(monkeypatch):
 
 
 @pytest.mark.parametrize("backend", ["thread", "process"])
-def test_a_measurement_outranks_an_observation(backend):
+def test_a_finished_dispatch_supersedes_the_probe(backend):
+    # The probe extrapolates a two-worker slice to the pool size, which is the
+    # free-scaling assumption this machinery exists to remove, one level down.
+    # A dispatch is measured at the worker count the block actually ran on, so
+    # once one exists the probe has served its purpose.
     _, spec = dense_map()
     dispatch._scaling_store(spec, backend, 0.9, measured=True)
-    dispatch._scaling_store(spec, backend, 0.0, measured=False)
-    assert dispatch._scaling_lookup(spec, backend) == 0.9
+    dispatch._scaling_store(spec, backend, 0.2, measured=False)
+    assert dispatch._scaling_lookup(spec, backend) == 0.2
 
 
 @pytest.mark.parametrize("backend", ["thread", "process"])
@@ -193,10 +198,78 @@ def test_an_observation_expires_so_a_block_is_retried():
     assert key not in dispatch._scaling
 
 
-def test_a_measurement_never_expires():
+def test_a_probe_expires_too_just_later():
+    # Nothing here is permanent. A probe cannot know the machine was quiet while
+    # it ran, so an entry that never expired would turn one bad sample into a
+    # block that is sequential for the life of the process.
     _, spec = dense_map()
-    dispatch._scaling[(spec.key, "thread")] = (0.8, dispatch._SCALING_MAX_USES * 2, True)
-    assert dispatch._scaling_lookup(spec, "thread") == 0.8
+    key = (spec.key, "thread")
+    dispatch._scaling[key] = (0.8, dispatch._SCALING_MAX_USES + 1, True)
+    assert dispatch._scaling_lookup(spec, "thread") == 0.8, "a probe outlasts an observation"
+    dispatch._scaling[key] = (0.8, dispatch._PROBE_MAX_USES, True)
+    assert dispatch._scaling_lookup(spec, "thread") is None
+    assert key not in dispatch._scaling
+
+
+def test_one_bad_reading_cannot_pin_a_block_for_the_process(monkeypatch):
+    # The failure this guards: a probe that ran while the machine was busy
+    # reads near zero, and a block whose body scales perfectly well never
+    # dispatches again.
+    monkeypatch.setattr(dispatch, "free_threaded", lambda: False)
+    analysis, spec = build(
+        block(["cells[i].v = cells[i].v * 2.0 + 1.0"], header="for i in range(len(cells)):")
+    )
+    n = 4000
+    env = {"cells": [Cell(float(v)) for v in range(n)]}
+    dispatch._scaling_store(spec, "thread", 0.0, measured=True)
+
+    backends = []
+    for _ in range(dispatch._PROBE_MAX_USES + 2):
+        dispatch._stats.clear()
+        # keep the per-iteration cost fed: the calibration memo expires on its
+        # own schedule, and this test is about the scaling entry, not that one
+        dispatch._memo[spec.key] = (2_000.0, n, 0)
+        run(spec, analysis, env)
+        backends.append(dispatch.get_block_stats()[spec.key]["backend"])
+    assert backends[0] == "sequential", "the bad reading should suppress the early runs"
+    assert "thread" in backends, "a single bad reading pinned the block permanently"
+
+
+def test_a_probe_that_cannot_run_alone_declines(monkeypatch):
+    # Two probes at once each time the other's threads and agree that neither
+    # body scales. Skipping leaves the block exactly where it was.
+    analysis, spec = dense_map()
+    n = 4000
+    env = {"xs": list(range(n)), "ys": [0] * n, "big": lambda v: v + 1}
+    plan = dispatch._plan_domain(spec.artifact, range(n))
+    gate = dispatch.preflight.check(spec, env, None)
+    dispatch._probe_lock.acquire()
+    try:
+        assert dispatch._measure_fraction(spec, plan, env, None, gate, 50_000.0) is None
+    finally:
+        dispatch._probe_lock.release()
+    assert (spec.key, "thread") not in dispatch._scaling
+
+
+def test_an_impossible_reading_is_discarded_not_stored(monkeypatch):
+    # A two-worker run of the same work cannot legitimately be much slower than
+    # one worker; the slice is sized so the dispatch is a couple of percent.
+    analysis, spec = dense_map()
+    n = 4000
+    env = {"xs": list(range(n)), "ys": [0] * n, "big": lambda v: v + 1}
+    plan = dispatch._plan_domain(spec.artifact, range(n))
+    gate = dispatch.preflight.check(spec, env, None)
+
+    real_wait = dispatch.wait
+
+    def slow_parallel(futures, *args, **kwargs):
+        result = real_wait(futures, *args, **kwargs)
+        time.sleep(0.05)  # stand in for another tenant on the machine
+        return result
+
+    monkeypatch.setattr(dispatch, "wait", slow_parallel)
+    assert dispatch._measure_fraction(spec, plan, env, None, gate, 50_000.0) is None
+    assert (spec.key, "thread") not in dispatch._scaling
 
 
 # --- routing -----------------------------------------------------------------

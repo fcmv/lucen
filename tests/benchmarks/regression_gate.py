@@ -111,8 +111,8 @@ def main() -> int:
     try:
         rows = []
         for idx, (name, _n, _src, _factory) in enumerate(WORKLOADS):
-            base_best: Optional[float] = None
-            cur_best: Optional[float] = None
+            base_samples: List[float] = []
+            cur_samples: List[float] = []
             base_backend = cur_backend = "?"
             for _ in range(args.pairs):
                 # alternate, so drift lands on both sides equally
@@ -120,14 +120,13 @@ def main() -> int:
                 c = _run(REPO, idx, "gate", args.regime, args.reps, args.warmup)
                 if b is None or c is None or b.get("skipped") or c.get("skipped"):
                     break
-                bb, cc = min(b["samples"]), min(c["samples"])
-                base_best = bb if base_best is None else min(base_best, bb)
-                cur_best = cc if cur_best is None else min(cur_best, cc)
+                base_samples.extend(b["samples"])
+                cur_samples.extend(c["samples"])
                 base_backend, cur_backend = _settled(b["backends"]), _settled(c["backends"])
-            if base_best is None or cur_best is None:
+            if not base_samples or not cur_samples:
                 print(f"  {name}: skipped")
                 continue
-            rows.append((name, base_best, cur_best, base_backend, cur_backend))
+            rows.append((name, base_samples, cur_samples, base_backend, cur_backend))
 
         canary_after = harness.canary()
         return _report(rows, canary_before, canary_after)
@@ -150,16 +149,24 @@ def _report(rows, canary_before: float, canary_after: float) -> int:
         )
     )
     print(_sep(width))
-    routing_changes, slowdowns = [], []
-    for name, base, cur, base_backend, cur_backend in rows:
+    routing_changes, slowdowns, unjudgeable = [], [], []
+    for name, base_samples, cur_samples, base_backend, cur_backend in rows:
+        base, cur = min(base_samples), min(cur_samples)
         ratio = cur / base
         routed = base_backend != cur_backend
-        slower = ratio > SPEED_TOLERANCE
+        # A cell whose own samples span more than the noise limit cannot support
+        # a verdict at this tolerance: the spread is larger than the effect. Say
+        # so rather than reporting whichever side the noise happened to favour.
+        spread = max(max(base_samples) / min(base_samples), max(cur_samples) / min(cur_samples))
+        noisy = spread > harness.SPREAD_LIMIT
+        slower = ratio > SPEED_TOLERANCE and not noisy
+        if noisy:
+            unjudgeable.append((name, spread))
         if routed:
             routing_changes.append((name, base_backend, cur_backend, ratio))
         if slower:
             slowdowns.append((name, base, cur, ratio))
-        verdict = "ROUTED" if routed else ("SLOWER" if slower else "ok")
+        verdict = "ROUTED" if routed else ("SLOWER" if slower else ("noisy" if noisy else "ok"))
         print(
             _row(
                 [
@@ -181,6 +188,18 @@ def _report(rows, canary_before: float, canary_after: float) -> int:
         print(f"UNUSABLE RUN: {complaint}")
         return 2
 
+    if unjudgeable:
+        print("### Too noisy to judge\n")
+        for name, spread in unjudgeable:
+            print(
+                f"  {name}: its own samples span {spread:.1f}x, wider than the "
+                f"{SPEED_TOLERANCE:.2f}x this is meant to detect"
+            )
+        print(
+            "\nINCONCLUSIVE: re-run on an idle machine, or with more rounds. "
+            "A cell this noisy can be made to say either answer.\n"
+        )
+
     if routing_changes:
         print("### Routing changed\n")
         for name, base_backend, cur_backend, ratio in routing_changes:
@@ -201,6 +220,8 @@ def _report(rows, canary_before: float, canary_after: float) -> int:
     if routing_changes:
         print("Routing moved but nothing got slower; confirm each move was intended.")
         return 1
+    if unjudgeable:
+        return 2
     print(
         "No regression: every workload routes as before and none is "
         f"slower than {SPEED_TOLERANCE:.2f}x."
