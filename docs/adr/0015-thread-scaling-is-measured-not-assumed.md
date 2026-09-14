@@ -37,7 +37,13 @@ measurement nothing changes.
 The fraction comes from whichever of two sources is available.
 
 A **slice probe** times a slice of the body on one worker and again split
-across two, and derives the fraction from the observed two-worker speedup. It
+across the pool, and derives the fraction from the observed speedup. It fans
+out to the worker count the dispatch will actually use rather than to two and
+extrapolating, because Amdahl's law will carry a two-worker reading up to
+twelve and the machine will not: the other eleven include SMT siblings worth a
+fraction of a core and E-cores worth less. The slice is sized per worker for
+the same reason - sized in total and then split, each worker gets a sliver and
+the reading describes the cost of handing work over rather than the body. It
 re-runs the body, so it is confined to the case where re-running is provably
 unobservable: a dense map, no reduction to double-count, no in-place mutation
 to repeat, no error collection, and a purity proof that was never waived by a

@@ -33,9 +33,28 @@ FT_THREAD_MIN_NS = 10_000
 # however many are dispatched. The share of the body that runs outside the GIL
 # is not knowable from the source, so it is measured (spec 5.17) and only then
 # allowed to raise the projected speedup above one.
-SCALING_PROBE_TARGET_NS = 4_000_000
+# Sized per worker, not in total. A slice sized in total and then split across
+# the pool gives each worker a sliver: at 61 us an iteration a 4 ms slice is 65
+# iterations, which is 5 per worker across twelve, and submitting the tasks then
+# costs more than running them. The probe read 1.19x on a body the dispatch
+# takes to 3.12x - pessimism as damaging as the optimism it replaced.
+SCALING_PROBE_PER_WORKER_NS = 1_000_000
 SCALING_PROBE_MIN_SLICE_NS = 2_000_000
 SCALING_PROBE_MIN_WORK_NS = 100_000_000
+# The duplicated work has to stay a small share of the block that pays for it.
+# A quarter of one execution, not an eighth: the probe is memoised for hundreds
+# of executions afterwards, so the share that matters is amortised and tiny,
+# while a guard tight enough to bite on the first execution simply refuses to
+# measure. At an eighth this declined every time on the benchmark's own
+# GIL-releasing workload and the promotion it exists to trigger never fired.
+SCALING_PROBE_MAX_SHARE = 4
+# Fanned-out samples to take, keeping the fastest. Each costs one slice divided
+# across the pool, so five of them cost well under one extra serial pass.
+SCALING_PROBE_SAMPLES = 5
+# Re-reads allowed while the stored probe sits below the promotion floor,
+# before that reading is accepted as the body's answer rather than the
+# machine's. Each costs one probe; the best of them is what is kept.
+SCALING_PROBE_RETRIES = 3
 GIL_THREAD_MIN_FRACTION = 0.5
 # A two-worker run of the same work cannot honestly come back much slower than
 # running it on one: the slice is sized so the dispatch it pays for is a couple

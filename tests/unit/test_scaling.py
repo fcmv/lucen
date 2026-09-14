@@ -156,7 +156,7 @@ def test_probe_declines_a_block_too_small_to_pay_for_it(monkeypatch):
     plan = dispatch._plan_domain(spec.artifact, range(n))
     gate = dispatch.preflight.check(spec, env, None)
     # total work well under the floor: the slice would cost more than the block
-    assert dispatch._measure_fraction(spec, plan, env, None, gate, 100.0) is None
+    assert dispatch._measure_fraction(spec, plan, env, None, gate, 100.0, 8) is None
 
 
 # --- the store ---------------------------------------------------------------
@@ -164,10 +164,10 @@ def test_probe_declines_a_block_too_small_to_pay_for_it(monkeypatch):
 
 @pytest.mark.parametrize("backend", ["thread", "process"])
 def test_a_finished_dispatch_supersedes_the_probe(backend):
-    # The probe extrapolates a two-worker slice to the pool size, which is the
-    # free-scaling assumption this machinery exists to remove, one level down.
-    # A dispatch is measured at the worker count the block actually ran on, so
-    # once one exists the probe has served its purpose.
+    # The probe fans a slice out to the pool size, so it measures the worker
+    # count the dispatch will use rather than projecting up from two. It is
+    # still a slice of one chunk under laboratory conditions; a finished
+    # dispatch ran the whole block under real ones, so it supersedes.
     _, spec = dense_map()
     dispatch._scaling_store(spec, backend, 0.9, measured=True)
     dispatch._scaling_store(spec, backend, 0.2, measured=False)
@@ -245,7 +245,7 @@ def test_a_probe_that_cannot_run_alone_declines(monkeypatch):
     gate = dispatch.preflight.check(spec, env, None)
     dispatch._probe_lock.acquire()
     try:
-        assert dispatch._measure_fraction(spec, plan, env, None, gate, 50_000.0) is None
+        assert dispatch._measure_fraction(spec, plan, env, None, gate, 50_000.0, 8) is None
     finally:
         dispatch._probe_lock.release()
     assert (spec.key, "thread") not in dispatch._scaling
@@ -268,7 +268,7 @@ def test_an_impossible_reading_is_discarded_not_stored(monkeypatch):
         return result
 
     monkeypatch.setattr(dispatch, "wait", slow_parallel)
-    assert dispatch._measure_fraction(spec, plan, env, None, gate, 50_000.0) is None
+    assert dispatch._measure_fraction(spec, plan, env, None, gate, 50_000.0, 8) is None
     assert (spec.key, "thread") not in dispatch._scaling
 
 
@@ -314,6 +314,23 @@ def test_an_unmeasured_map_keeps_the_process_path(monkeypatch):
     env = {"xs": list(range(n)), "ys": [0] * n, "big": lambda v: v * 2 + 1}
     run(spec, analysis, env)
     assert dispatch.get_block_stats()[spec.key]["backend"] == "process"
+
+
+def test_a_measurement_does_not_promote_on_a_free_threaded_build(monkeypatch):
+    # The measured promotion mirrors the free-threaded one rather than
+    # compounding it. On a free-threaded build the rule that decides is the one
+    # ADR 0013 measured - shared-container contention, not the GIL - and a body
+    # light enough to fall through that branch is the one contention hurts most.
+    monkeypatch.setattr(dispatch, "free_threaded", lambda: True)
+    analysis, spec = dense_map()
+    n = 2000
+    # below FT_THREAD_MIN_NS, so the free-threaded branch declines to promote
+    _seed(spec, n, 1.0, t_ns=costmodel.FT_THREAD_MIN_NS / 10)
+    env = {"xs": list(range(n)), "ys": [0] * n, "big": lambda v: v * 2 + 1}
+    got = run(spec, analysis, env)
+    assert got["ys"] == [v * 2 + 1 for v in range(n)]
+    stats = dispatch.get_block_stats()[spec.key]
+    assert not stats["promoted_to_thread"]
 
 
 def test_an_explicit_process_backend_is_never_promoted(monkeypatch):

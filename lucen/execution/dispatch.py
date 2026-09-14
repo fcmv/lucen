@@ -57,14 +57,15 @@ _memo: Dict[Tuple[str, int], Tuple[float, int, int]] = {}
 # a block that is sequential for the life of the process. Both expire; the
 # probe just gets a longer budget, having cost real work to obtain.
 #
-# A finished dispatch supersedes a probe rather than deferring to it. The probe
-# splits a slice across two workers and extrapolates to the pool size, and that
-# extrapolation is measurably optimistic - the same free-scaling assumption
-# this machinery exists to remove, one level down. An observation is taken at
-# the worker count the block actually runs on, so once one exists it is the
-# better evidence and the probe has served its purpose, which was to decide the
-# first dispatch before any observation could exist.
+# A finished dispatch supersedes a probe rather than deferring to it. Both are
+# now taken at the pool's worker count, but a probe times one slice under
+# laboratory conditions while a dispatch ran the whole block under real ones,
+# so once an observation exists the probe has served its purpose, which was to
+# decide the first dispatch before any observation could exist.
 _scaling: Dict[Tuple[Tuple[str, int], str], Tuple[float, int, bool]] = {}
+# probes attempted per block, kept apart from the entry so a store cannot
+# reset the retry budget that governs whether to probe again
+_probes: Dict[Tuple[str, int], int] = {}
 _collected: Dict[Tuple[str, int], List[Tuple[int, BaseException]]] = {}
 _stats: Dict[Tuple[str, int], Dict[str, Any]] = {}
 
@@ -126,6 +127,7 @@ def get_block_stats() -> Dict[Tuple[str, int], Dict[str, Any]]:
 def reset_runtime_state() -> None:
     _memo.clear()
     _scaling.clear()
+    _probes.clear()
     _collected.clear()
     _stats.clear()
 
@@ -352,8 +354,20 @@ def _execute(spec, iterable, env, module_globals, force_backend, stats):
         # the slice probe splits the body across two threads, so what it
         # measures is a thread fraction whichever backend the block is on
         thread_fraction = _scaling_lookup(spec, "thread")
-        if thread_fraction is None and _scaling_probe_ok(spec):
-            thread_fraction = _measure_fraction(spec, plan, env, module_globals, gate, t_ns)
+        # A reading below the floor is the one that costs something to be wrong
+        # about: it is the difference between promoting and not. Re-probe a few
+        # times before accepting it, and keep the best, so a body that does
+        # scale is not held back by the first sample that landed badly.
+        if _scaling_probe_ok(spec) and (
+            thread_fraction is None
+            or (
+                thread_fraction < costmodel.GIL_THREAD_MIN_FRACTION
+                and _probe_attempts(spec) < costmodel.SCALING_PROBE_RETRIES
+            )
+        ):
+            measured = _measure_fraction(spec, plan, env, module_globals, gate, t_ns, workers)
+            if measured is not None:
+                thread_fraction = max(measured, thread_fraction or 0.0)
         if (
             force_backend is None
             and backend == "process"
@@ -366,9 +380,16 @@ def _execute(spec, iterable, env, module_globals, force_backend, stats):
         # for a pickled round trip, which the shape-based routing (ADR 0013)
         # cannot see. Only a measurement promotes; an unmeasured body keeps the
         # process path it was routed to.
+        #
+        # This mirrors the free-threaded promotion above rather than compounding
+        # it, so it is explicitly GIL-only. On a free-threaded build the rule
+        # that matters is the one 0013 measured - shared-container contention,
+        # not the GIL - and a body light enough to fall through that branch is
+        # exactly the one that contention hurts most.
         elif (
             force_backend is None
             and backend == "process"
+            and not free_threaded()
             and _explicit_backend(spec) is None
             and thread_fraction is not None
             and thread_fraction >= costmodel.GIL_THREAD_MIN_FRACTION
@@ -843,6 +864,18 @@ def _scaling_lookup(spec, backend: str) -> Optional[float]:
         return fraction
 
 
+def _probe_attempts(spec) -> int:
+    """How many times this block has been probed, ever.
+
+    Counted apart from the entry's use count, which resets on every store: a
+    retry budget read from something that resets when the retry stores its
+    result is not a budget at all, and the probe re-runs on every execution
+    for the life of the block.
+    """
+    with _memo_lock:
+        return _probes.get(spec.key, 0)
+
+
 def _scaling_store(spec, backend: str, fraction: float, measured: bool) -> None:
     key = (spec.key, backend)
     with _memo_lock:
@@ -850,17 +883,26 @@ def _scaling_store(spec, backend: str, fraction: float, measured: bool) -> None:
         if entry is not None and not entry[2] and not measured:
             # smooth the inferred estimate: one dispatch carries scheduler noise
             fraction = (entry[0] + fraction) / 2.0
+        elif entry is not None and entry[2] and measured:
+            # Keep the best probe, not the latest. Anything else running on the
+            # machine can only make a slice look like it scales worse than it
+            # does, never better, so of two readings of the same body the higher
+            # one is the less contaminated. Taking the latest instead lets one
+            # unlucky sample decide, which is what a probe stored for hundreds
+            # of executions must not do.
+            fraction = max(entry[0], fraction)
         _scaling[key] = (fraction, 0, measured)
 
 
-def _warm_two(pool) -> None:
-    """Force two worker threads to exist before anything is timed.
+def _warm_workers(pool, count: int) -> None:
+    """Force `count` worker threads to exist before anything is timed.
 
-    A pool starts its threads on demand, so the first of the two probe chunks
-    would otherwise be charged for spawning the thread that runs the second.
+    A pool starts its threads on demand, so the first probe chunks would
+    otherwise be charged for spawning the threads that run the later ones - and
+    the wider the fan-out, the more of the measurement that spawning would be.
     """
-    barrier = threading.Barrier(3, timeout=1.0)
-    for _ in range(2):
+    barrier = threading.Barrier(count + 1, timeout=1.0)
+    for _ in range(count):
         pool.submit(barrier.wait)
     try:
         barrier.wait()
@@ -868,20 +910,36 @@ def _warm_two(pool) -> None:
         barrier.abort()
 
 
-def _measure_fraction(spec, plan, env, module_globals, gate, t_ns: float) -> Optional[float]:
-    """Time a slice of the body on one worker and again on two.
+def _measure_fraction(
+    spec, plan, env, module_globals, gate, t_ns: float, workers: int
+) -> Optional[float]:
+    """Time a slice of the body on one worker and again on `workers`.
 
-    The slice is sized so its serial run dwarfs the two dispatches it is
-    compared against, and both runs write into records that are discarded, so
-    the measurement costs duplicated work and changes nothing.
+    On the worker count the dispatch will actually use, not on two. Amdahl's law
+    will happily carry a two-worker reading up to twelve, but the machine will
+    not: a measured process dispatch reached 5.78x where the same arithmetic
+    from a clean two-worker reading implies 10.46x, because the eleven other
+    "workers" include SMT siblings worth a fraction of a core and E-cores worth
+    less. Splitting the same slice the way the dispatch will split it prices
+    that in instead of projecting past it.
+
+    The slice is sized so its serial run dwarfs the dispatches it is compared
+    against, and every run writes into records that are discarded, so the
+    measurement costs duplicated work and changes nothing.
     """
-    if t_ns * plan.n < costmodel.SCALING_PROBE_MIN_WORK_NS:
+    total_ns = t_ns * plan.n
+    if total_ns < costmodel.SCALING_PROBE_MIN_WORK_NS:
         return None
-    width = int(max(costmodel.SCALING_PROBE_TARGET_NS // max(t_ns, 1.0), 4))
-    width = min(width, plan.n // 2)
-    # the slice has to dwarf the two dispatches it is timed against, or the
-    # measurement reports the pool rather than the body
-    if width < 4 or width * t_ns < costmodel.SCALING_PROBE_MIN_SLICE_NS:
+    fanout = max(2, min(workers, os.cpu_count() or 4))
+    # each worker gets a share worth dispatching to, so the reading is the body
+    # scaling and not the cost of handing the work over
+    per_worker = costmodel.SCALING_PROBE_PER_WORKER_NS / max(t_ns, 1.0)
+    width = min(int(max(per_worker * fanout, fanout)), plan.n // 2)
+    if width < fanout or width * t_ns < costmodel.SCALING_PROBE_MIN_SLICE_NS:
+        return None
+    # one serial pass plus two fanned-out passes, all of it duplicated work
+    cost_ns = width * t_ns * (1.0 + costmodel.SCALING_PROBE_SAMPLES / fanout)
+    if cost_ns * costmodel.SCALING_PROBE_MAX_SHARE > total_ns:
         return None
     chunk_fn, _ = spec.fns()
 
@@ -891,7 +949,8 @@ def _measure_fraction(spec, plan, env, module_globals, gate, t_ns: float) -> Opt
         with nested_guard.dispatch_scope():
             chunk_fn(*args)
 
-    half = width // 2
+    edges = [(width * i) // fanout for i in range(fanout + 1)]
+    slices = [(edges[i], edges[i + 1]) for i in range(fanout) if edges[i + 1] > edges[i]]
     parallel: Optional[int] = None
     # A probe running beside another probe times the other one's threads and
     # reads it as this body failing to scale. Skip rather than queue: the block
@@ -899,16 +958,22 @@ def _measure_fraction(spec, plan, env, module_globals, gate, t_ns: float) -> Opt
     # answers for it once a dispatch finishes.
     if not _probe_lock.acquire(blocking=False):
         return None
+    with _memo_lock:
+        _probes[spec.key] = _probes.get(spec.key, 0) + 1
     try:
-        pool = _ensure_pool(max(2, os.cpu_count() or 4))
-        _warm_two(pool)
+        pool = _ensure_pool(max(fanout, os.cpu_count() or 4))
+        _warm_workers(pool, len(slices))
         t0 = time.perf_counter_ns()
         run(0, width)
         serial = time.perf_counter_ns() - t0
-        # best of two: one sample of a two-thread run is mostly scheduler luck
-        for _ in range(2):
+        # A fanned-out run is only as fast as its slowest worker, so any thread
+        # that loses its slice to a scheduler hiccup drags the whole reading
+        # down. Interference can only ever make the run slower, so the fastest
+        # sample is the one least contaminated - and with a dozen workers there
+        # is a dozen times the chance of catching one.
+        for _ in range(costmodel.SCALING_PROBE_SAMPLES):
             t0 = time.perf_counter_ns()
-            futures = [pool.submit(run, 0, half), pool.submit(run, half, width)]
+            futures = [pool.submit(run, a, b) for a, b in slices]
             wait(futures)
             elapsed = time.perf_counter_ns() - t0
             if any(f.exception() is not None for f in futures):
@@ -928,7 +993,7 @@ def _measure_fraction(spec, plan, env, module_globals, gate, t_ns: float) -> Opt
     # evidence about an unrelated process.
     if speedup < costmodel.SCALING_MIN_CREDIBLE_SPEEDUP:
         return None
-    fraction = costmodel.parallel_fraction(speedup, 2)
+    fraction = costmodel.parallel_fraction(speedup, len(slices))
     _scaling_store(spec, "thread", fraction, measured=True)
     return fraction
 
