@@ -79,11 +79,20 @@ it has to be observed.
 
 ## Consequences
 
-- The routing invariant holds: on the benchmark matrix the gate still selects
-  the fastest backend on every workload, with every backend bit-identical.
-- A GIL-releasing dense map is promoted rather than declined. On the validation
-  workload (sha256 over 64 KiB blocks) the gate moved from process at 450 ms to
-  thread at 42 ms, against 138 ms sequential.
+- The routing invariant holds in both regimes the routing check measures, with
+  every backend bit-identical to plain Python on every workload.
+- A GIL-releasing dense map is promoted rather than declined. The matrix carries
+  one now (zlib over 64 KiB blocks) rather than leaving the case to a script
+  beside it. Cold, the gate moved from process at 771 ms to thread at 133 ms,
+  against 640 ms sequential; settled, from process at 135 ms to thread at 78 ms.
+  The routing check confirms thread is the fastest available backend in both.
+- The regime decides how much of this shows. Cold - every execution a first
+  execution, which is what a script, a CLI invocation or a CI job runs - three
+  of nine workloads change backend and two of those predate this work: medium
+  map 2.3x faster and nested heavy 4.8x faster, both leaving the process path
+  they could not pay for. Settled, only the promotion remains and the other
+  eight workloads sit within noise of the baseline. A steady-only measurement
+  is not evidence about either.
 - A GIL-bound by-reference block stops parallelising once it has been observed
   not to scale, returning the dispatch overhead it was spending for nothing:
   109 ms to 80 ms on the validation workload.
