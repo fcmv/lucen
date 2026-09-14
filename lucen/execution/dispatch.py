@@ -46,22 +46,10 @@ _pool_lock = threading.Lock()
 _memo_lock = threading.Lock()
 _stats_lock = threading.Lock()
 _memo: Dict[Tuple[str, int], Tuple[float, int, int]] = {}
-# Keyed by (block, backend): the two backends scale for unrelated reasons - a
-# thread on how much of the body leaves the GIL, a process on how many of the
-# workers are cores that can run one at full speed - so neither measurement
-# says anything about the other.
-#
-# The value is (fraction, uses, measured). Neither kind is permanent, because
-# neither can be verified after the fact: a probe cannot know the machine was
-# quiet while it ran, and an entry that never expires turns one bad sample into
-# a block that is sequential for the life of the process. Both expire; the
-# probe just gets a longer budget, having cost real work to obtain.
-#
-# A finished dispatch supersedes a probe rather than deferring to it. Both are
-# now taken at the pool's worker count, but a probe times one slice under
-# laboratory conditions while a dispatch ran the whole block under real ones,
-# so once an observation exists the probe has served its purpose, which was to
-# decide the first dispatch before any observation could exist.
+# (block, backend) -> (fraction, uses, measured). Keyed by backend because the
+# two scale for unrelated reasons, so neither measurement answers for the other.
+# Both kinds expire: an entry that never did would let one bad sample pin a
+# block for the life of the process. An observation supersedes a probe (ADR 0015).
 _scaling: Dict[Tuple[Tuple[str, int], str], Tuple[float, int, bool]] = {}
 # probes attempted per block, kept apart from the entry so a store cannot
 # reset the retry budget that governs whether to probe again
@@ -376,16 +364,10 @@ def _execute(spec, iterable, env, module_globals, force_backend, stats):
             and t_ns >= costmodel.FT_THREAD_MIN_NS
         ):
             backend = "thread"
-        # A body that measurably yields the GIL scales on threads without paying
-        # for a pickled round trip, which the shape-based routing (ADR 0013)
-        # cannot see. Only a measurement promotes; an unmeasured body keeps the
-        # process path it was routed to.
-        #
-        # This mirrors the free-threaded promotion above rather than compounding
-        # it, so it is explicitly GIL-only. On a free-threaded build the rule
-        # that matters is the one 0013 measured - shared-container contention,
-        # not the GIL - and a body light enough to fall through that branch is
-        # exactly the one that contention hurts most.
+        # A body that measurably yields the GIL scales on threads without a
+        # pickled round trip, which the shape-based routing cannot see. Only a
+        # measurement promotes. GIL-only: on a free-threaded build the rule that
+        # decides is shared-container contention, which ADR 0013 measured.
         elif (
             force_backend is None
             and backend == "process"
@@ -913,19 +895,12 @@ def _warm_workers(pool, count: int) -> None:
 def _measure_fraction(
     spec, plan, env, module_globals, gate, t_ns: float, workers: int
 ) -> Optional[float]:
-    """Time a slice of the body on one worker and again on `workers`.
+    """Time a slice of the body on one worker and again fanned out to `workers`.
 
-    On the worker count the dispatch will actually use, not on two. Amdahl's law
-    will happily carry a two-worker reading up to twelve, but the machine will
-    not: a measured process dispatch reached 5.78x where the same arithmetic
-    from a clean two-worker reading implies 10.46x, because the eleven other
-    "workers" include SMT siblings worth a fraction of a core and E-cores worth
-    less. Splitting the same slice the way the dispatch will split it prices
-    that in instead of projecting past it.
-
-    The slice is sized so its serial run dwarfs the dispatches it is compared
-    against, and every run writes into records that are discarded, so the
-    measurement costs duplicated work and changes nothing.
+    Fanned out to the count the dispatch will use, not to two and extrapolated:
+    Amdahl's law carries a two-worker reading to twelve but the machine does not,
+    since the others are SMT siblings and E-cores worth a fraction of a core each
+    (ADR 0015). Records are discarded, so the measurement only costs work.
     """
     total_ns = t_ns * plan.n
     if total_ns < costmodel.SCALING_PROBE_MIN_WORK_NS:
@@ -964,33 +939,15 @@ def _measure_fraction(
     try:
         pool = _ensure_pool(max(fanout, os.cpu_count() or 4))
         _warm_workers(pool, len(slices))
-        # One worker's share, scaled, rather than the whole slice. The serial
-        # pass was the largest single part of the probe and most of it was
-        # redundant: what the comparison needs is a per-iteration cost on the
-        # same code path, not a second full traversal. The calibration probe's
-        # t_ns cannot stand in for it - measured against the sequential twin, it
-        # runs 7 to 10 per cent dearer than the chunk function on the bodies
-        # that reach here, and crediting the parallel run with that difference
-        # would inflate the speedup in exactly the direction this machinery
-        # exists to stop.
-        # The reading runs optimistic on a memory-bound body - 0.78 against a
-        # true 0.65 on the benchmark's GIL-releasing map - and cache warmth is
-        # not why: an untimed fanned-out pass before this baseline, to equalise
-        # it, moved the median by less than the run-to-run spread. The cause is
-        # residency, not warmth. A slice sized to take a few milliseconds fits
-        # in cache where the block it stands for does not, so it scales better
-        # than the block will. That is inherent to probing a slice, and it is
-        # why a finished dispatch supersedes the probe: the observation is taken
-        # on the whole block, at the real worker count, against real bandwidth.
+        # One worker's share, scaled, not the whole slice. The calibration
+        # probe's t_ns cannot stand in: measured on the twin it runs 7 to 10 per
+        # cent dearer than the chunk function, which would inflate the speedup.
         baseline_width = max(width // fanout, 2)
         t0 = time.perf_counter_ns()
         run(0, baseline_width)
         serial = ((time.perf_counter_ns() - t0) / baseline_width) * width
-        # A fanned-out run is only as fast as its slowest worker, so any thread
-        # that loses its slice to a scheduler hiccup drags the whole reading
-        # down. Interference can only ever make the run slower, so the fastest
-        # sample is the one least contaminated - and with a dozen workers there
-        # is a dozen times the chance of catching one.
+        # Fastest sample wins: a fanned-out run is only as quick as its slowest
+        # worker, and interference can only ever slow one down.
         for _ in range(costmodel.SCALING_PROBE_SAMPLES):
             t0 = time.perf_counter_ns()
             futures = [pool.submit(run, a, b) for a, b in slices]
@@ -1032,15 +989,10 @@ def _prior_runs(spec) -> int:
         return agg["runs"] if agg else 0
 
 
-# The pool is built by the first dispatch that needs it, so that dispatch pays
-# every worker's interpreter start and re-import; a later block finds the pool
-# standing and pays nothing. Hence a conditional charge rather than a constant in
-# the overhead model - and an amortised one, because the pool outlives the
-# execution that builds it. Charging one execution the whole cost declines the
-# block, which means the pool is never built, which means the next execution is
-# charged again: a block that would repay the pool in three runs would never get
-# to the third. Dividing by the runs seen so far lets a hot block cross over
-# while a block that runs once is still told the truth.
+# Charged only when the pool is cold, and amortised over the runs seen: the
+# pool outlives the execution that builds it, and charging one execution the
+# whole cost declines the block, so the pool is never built and the next
+# execution is charged again.
 def _warmup_charge(backend: str, workers: int, prior_runs: int) -> float:
     if backend != "process":
         return 0.0
