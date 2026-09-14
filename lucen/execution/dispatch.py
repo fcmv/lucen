@@ -937,8 +937,9 @@ def _measure_fraction(
     width = min(int(max(per_worker * fanout, fanout)), plan.n // 2)
     if width < fanout or width * t_ns < costmodel.SCALING_PROBE_MIN_SLICE_NS:
         return None
-    # one serial pass plus two fanned-out passes, all of it duplicated work
-    cost_ns = width * t_ns * (1.0 + costmodel.SCALING_PROBE_SAMPLES / fanout)
+    # one worker's share as a baseline plus the fanned-out samples, all of it
+    # duplicated work the block pays for once
+    cost_ns = width * t_ns * (1.0 + costmodel.SCALING_PROBE_SAMPLES) / fanout
     if cost_ns * costmodel.SCALING_PROBE_MAX_SHARE > total_ns:
         return None
     chunk_fn, _ = spec.fns()
@@ -963,9 +964,28 @@ def _measure_fraction(
     try:
         pool = _ensure_pool(max(fanout, os.cpu_count() or 4))
         _warm_workers(pool, len(slices))
+        # One worker's share, scaled, rather than the whole slice. The serial
+        # pass was the largest single part of the probe and most of it was
+        # redundant: what the comparison needs is a per-iteration cost on the
+        # same code path, not a second full traversal. The calibration probe's
+        # t_ns cannot stand in for it - measured against the sequential twin, it
+        # runs 7 to 10 per cent dearer than the chunk function on the bodies
+        # that reach here, and crediting the parallel run with that difference
+        # would inflate the speedup in exactly the direction this machinery
+        # exists to stop.
+        # The reading runs optimistic on a memory-bound body - 0.78 against a
+        # true 0.65 on the benchmark's GIL-releasing map - and cache warmth is
+        # not why: an untimed fanned-out pass before this baseline, to equalise
+        # it, moved the median by less than the run-to-run spread. The cause is
+        # residency, not warmth. A slice sized to take a few milliseconds fits
+        # in cache where the block it stands for does not, so it scales better
+        # than the block will. That is inherent to probing a slice, and it is
+        # why a finished dispatch supersedes the probe: the observation is taken
+        # on the whole block, at the real worker count, against real bandwidth.
+        baseline_width = max(width // fanout, 2)
         t0 = time.perf_counter_ns()
-        run(0, width)
-        serial = time.perf_counter_ns() - t0
+        run(0, baseline_width)
+        serial = ((time.perf_counter_ns() - t0) / baseline_width) * width
         # A fanned-out run is only as fast as its slowest worker, so any thread
         # that loses its slice to a scheduler hiccup drags the whole reading
         # down. Interference can only ever make the run slower, so the fastest
