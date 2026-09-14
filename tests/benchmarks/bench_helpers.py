@@ -1,4 +1,5 @@
 import math
+import random
 import zlib
 
 
@@ -17,20 +18,17 @@ def squeeze(block):
     return zlib.compress(block, 6)
 
 
-def pseudo_random_block(size):
+def pseudo_random_block(size, seed=12345):
     """A deterministic block that does not compress away to nothing.
 
     Deterministic because the benchmark compares a run against a golden run
-    built from a second call to the same factory; incompressible-ish because a
-    block of zeroes would deflate faster than it takes to hand it over, which
-    is the opposite of the workload this is here to represent.
+    built from a second call to the same factory, and a Mersenne Twister seeded
+    by hand gives the same bytes on every platform and version. Incompressible
+    because a block of zeroes, or one tiled from a smaller pattern, would
+    deflate faster than it takes to hand it over - the opposite of the workload
+    this exists to represent.
     """
-    out = bytearray(size)
-    state = 12345
-    for i in range(size):
-        state = (1103515245 * state + 12345) & 0x7FFFFFFF
-        out[i] = (state >> 16) & 0xFF
-    return bytes(out)
+    return random.Random(seed).randbytes(size)
 
 
 def heavy(x):
