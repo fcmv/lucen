@@ -1375,7 +1375,7 @@ def test_probe_measures_only_what_is_left_to_run(monkeypatch):
     _, spec = build(src)
     seen: list = []
 
-    def record_remaining(spec_, t_ns, remaining, workers, n_chunks, backend):
+    def record_remaining(spec_, t_ns, remaining, *rest, **kw):
         seen.append(remaining)
         return False
 
@@ -1534,7 +1534,9 @@ def test_the_free_threaded_promotion_reaches_the_cost_model(monkeypatch):
     monkeypatch.setattr(
         dispatch,
         "_profitable",
-        lambda spec_, t_ns, remaining, workers, n_chunks, backend: seen.append(backend) or True,
+        lambda spec_, t_ns, remaining, workers, n_chunks, backend, *rest, **kw: (
+            seen.append(backend) or True
+        ),
     )
     env = {"xs": list(range(n)), "ys": [0] * n, "big": lambda v: v * 2 + 1}
     execute(spec, range(n), env)
