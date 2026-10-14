@@ -912,9 +912,9 @@ def _measure_fraction(
     width = min(int(max(per_worker * fanout, fanout)), plan.n // 2)
     if width < fanout or width * t_ns < costmodel.SCALING_PROBE_MIN_SLICE_NS:
         return None
-    # one worker's share as a baseline plus the fanned-out samples, all of it
-    # duplicated work the block pays for once
-    cost_ns = width * t_ns * (1.0 + costmodel.SCALING_PROBE_SAMPLES) / fanout
+    baseline_width = max(width // fanout, 2)
+    # Charge all duplicated work without assuming the scaling being measured.
+    cost_ns = (baseline_width + width) * t_ns * costmodel.SCALING_PROBE_SAMPLES
     if cost_ns * costmodel.SCALING_PROBE_MAX_SHARE > total_ns:
         return None
     chunk_fn, _ = spec.fns()
@@ -927,6 +927,7 @@ def _measure_fraction(
 
     edges = [(width * i) // fanout for i in range(fanout + 1)]
     slices = [(edges[i], edges[i + 1]) for i in range(fanout) if edges[i + 1] > edges[i]]
+    serial: Optional[int] = None
     parallel: Optional[int] = None
     # A probe running beside another probe times the other one's threads and
     # reads it as this body failing to scale. Skip rather than queue: the block
@@ -939,16 +940,13 @@ def _measure_fraction(
     try:
         pool = _ensure_pool(max(fanout, os.cpu_count() or 4))
         _warm_workers(pool, len(slices))
-        # One worker's share, scaled, not the whole slice. The calibration
-        # probe's t_ns cannot stand in: measured on the twin it runs 7 to 10 per
-        # cent dearer than the chunk function, which would inflate the speedup.
-        baseline_width = max(width // fanout, 2)
-        t0 = time.perf_counter_ns()
-        run(0, baseline_width)
-        serial = ((time.perf_counter_ns() - t0) / baseline_width) * width
-        # Fastest sample wins: a fanned-out run is only as quick as its slowest
-        # worker, and interference can only ever slow one down.
+        # Interleave both sides and keep their fastest samples. A single slow
+        # serial baseline would credit scheduler interference as thread gain.
         for _ in range(costmodel.SCALING_PROBE_SAMPLES):
+            t0 = time.perf_counter_ns()
+            run(0, baseline_width)
+            elapsed = time.perf_counter_ns() - t0
+            serial = elapsed if serial is None else min(serial, elapsed)
             t0 = time.perf_counter_ns()
             futures = [pool.submit(run, a, b) for a, b in slices]
             wait(futures)
@@ -960,9 +958,9 @@ def _measure_fraction(
         return None
     finally:
         _probe_lock.release()
-    if not parallel or parallel <= 0:
+    if serial is None or not parallel or parallel <= 0:
         return None
-    speedup = serial / parallel
+    speedup = (serial / baseline_width) * width / parallel
     # The slice is sized so its serial run dwarfs the two dispatches it is timed
     # against, so even a body that never yields the GIL comes back at roughly
     # 1.0. A reading far below that is not this body refusing to scale, it is

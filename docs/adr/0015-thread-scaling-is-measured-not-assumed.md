@@ -52,6 +52,11 @@ sized to take a few milliseconds so it dwarfs the two dispatches it is timed
 against, and the block must be large enough that the duplicated work is a small
 share of it.
 
+The serial and fanned-out timings are interleaved across the same number of
+samples, and each side uses its fastest sample. A slow serial sample must not
+inflate the inferred thread gain. The budget counts every duplicated iteration
+on both sides without assuming the parallel speedup it is about to measure.
+
 An **observation** of a finished thread dispatch -- the projected serial time
 over the wall time it actually took -- costs nothing and is available for every
 shape, including the ones the slice probe may not re-run. It arrives one

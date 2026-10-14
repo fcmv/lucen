@@ -11,6 +11,7 @@ from __future__ import annotations
 import ast
 import copy
 import time
+from concurrent.futures import Future
 
 import pytest
 
@@ -157,6 +158,97 @@ def test_probe_declines_a_block_too_small_to_pay_for_it(monkeypatch):
     gate = dispatch.preflight.check(spec, env, None)
     # total work well under the floor: the slice would cost more than the block
     assert dispatch._measure_fraction(spec, plan, env, None, gate, 100.0, 8) is None
+
+
+def _fed_probe(monkeypatch, serial_ns, parallel_ns, n=8000, t_ns=50_000.0, workers=12):
+    _, spec = dense_map()
+    env = {"xs": list(range(n)), "ys": [0] * n, "big": lambda v: v + 1}
+    plan = dispatch._plan_domain(spec.artifact, range(n))
+    gate = dispatch.preflight.check(spec, env, None)
+    serial_samples = iter(serial_ns)
+    parallel_samples = iter(parallel_ns)
+    timing = {"started": False, "parallel": False}
+
+    def clock():
+        if not timing["started"]:
+            timing.update(started=True, parallel=False)
+            return 0
+        timing["started"] = False
+        return next(parallel_samples if timing["parallel"] else serial_samples)
+
+    monkeypatch.setattr(dispatch.time, "perf_counter_ns", clock)
+    monkeypatch.setattr(dispatch.os, "cpu_count", lambda: workers)
+    monkeypatch.setattr(dispatch, "_warm_workers", lambda *args: None)
+    ranges = []
+    new_record = dispatch._new_record
+
+    def record(spec, plan, ordinal, a, b):
+        ranges.append((a, b))
+        return new_record(spec, plan, ordinal, a, b)
+
+    class InlinePool:
+        def submit(self, fn, *args):
+            timing["parallel"] = True
+            future = Future()
+            try:
+                future.set_result(fn(*args))
+            except BaseException as exc:
+                future.set_exception(exc)
+            return future
+
+    monkeypatch.setattr(dispatch, "_new_record", record)
+    monkeypatch.setattr(dispatch, "_ensure_pool", lambda count: InlinePool())
+    fraction = dispatch._measure_fraction(spec, plan, env, None, gate, t_ns, workers)
+    assert env["ys"] == [0] * n
+    assert not dispatch._probe_lock.locked()
+    return fraction, spec, ranges
+
+
+@pytest.mark.parametrize("slow_sample", range(costmodel.SCALING_PROBE_SAMPLES))
+def test_a_slow_serial_sample_cannot_falsely_promote_threads(monkeypatch, slow_sample):
+    serial = [1_000_000] * costmodel.SCALING_PROBE_SAMPLES
+    serial[slow_sample] = 5_000_000
+    fraction, spec, ranges = _fed_probe(monkeypatch, serial, [12_000_000] * len(serial))
+    assert fraction == 0.0
+    assert fraction < costmodel.GIL_THREAD_MIN_FRACTION
+    assert dispatch._scaling_lookup(spec, "thread") == 0.0
+    assert ranges == ([(0, 20)] + [(20 * i, 20 * (i + 1)) for i in range(12)]) * len(serial)
+
+
+def test_probe_compares_the_fastest_serial_and_parallel_samples(monkeypatch):
+    fraction, spec, _ = _fed_probe(
+        monkeypatch,
+        [2_000_000, 1_000_000, 3_000_000, 2_000_000, 2_000_000],
+        [6_000_000, 9_000_000, 3_000_000, 6_000_000, 6_000_000],
+    )
+    assert fraction == pytest.approx(costmodel.parallel_fraction(4.0, 12))
+    assert fraction >= costmodel.GIL_THREAD_MIN_FRACTION
+    assert dispatch._scaling_lookup(spec, "thread") == fraction
+
+
+@pytest.mark.parametrize(
+    "n,t_ns,workers,affordable",
+    [
+        (5199, 50_000.0, 12, False),
+        (5200, 50_000.0, 12, True),
+        (119, 2_000_000.0, 4, False),
+        (120, 2_000_000.0, 4, True),
+    ],
+)
+def test_probe_budget_counts_all_duplicated_iterations(monkeypatch, n, t_ns, workers, affordable):
+    fraction, spec, ranges = _fed_probe(
+        monkeypatch, [1_000_000] * 5, [2_000_000] * 5, n, t_ns, workers
+    )
+    if affordable:
+        assert fraction is not None
+        duplicated_ns = sum(b - a for a, b in ranges) * t_ns
+        assert duplicated_ns * costmodel.SCALING_PROBE_MAX_SHARE == n * t_ns
+        assert dispatch._probe_attempts(spec) == 1
+    else:
+        assert fraction is None
+        assert ranges == []
+        assert dispatch._probe_attempts(spec) == 0
+        assert dispatch._scaling_lookup(spec, "thread") is None
 
 
 # --- the store ---------------------------------------------------------------
