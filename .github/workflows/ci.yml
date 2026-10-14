@@ -142,7 +142,7 @@ jobs:
           pytest -q -m "not perf" tests/unit tests/integration tests/property
 
   coverage:
-    name: coverage (>= 85%)
+    name: coverage (> 95%)
     needs: fast-checks
     runs-on: ubuntu-latest
     steps:
