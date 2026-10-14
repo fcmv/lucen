@@ -19,6 +19,7 @@ BENCHMARKS = Path(__file__).resolve().parent
 if str(BENCHMARKS) not in sys.path:
     sys.path.insert(0, str(BENCHMARKS))
 
+import harness  # noqa: E402
 from bench import WORKLOADS, build_spec, iterable_for  # noqa: E402
 
 
@@ -61,8 +62,7 @@ def main() -> int:
     samples, backends = [], []
     for _ in range(args.reps):
         if args.regime == "cold":
-            dispatch.reset_runtime_state()
-            process_backend.shutdown()
+            harness._reset(cold=True)
         samples.append(once())
         stats = list(dispatch.get_block_stats().values())
         backends.append(stats[-1]["backend"] if stats else "?")

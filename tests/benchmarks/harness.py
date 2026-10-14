@@ -128,9 +128,50 @@ def _reset(cold: bool) -> None:
 
     dispatch.reset_runtime_state()
     if cold:
-        # the memo and the scaling store are Lucen's memory; the pool is the
-        # operating system's, and a cold rep has to mean both are gone
+        dispatch.shutdown()
         process_backend.shutdown()
+        if hasattr(process_backend, "_warmup_ns"):
+            process_backend._warmup_ns = None
+        process_backend._spawn_safety.clear()
+
+
+class _RuntimeState:
+    """Each alternative owns its adaptive history and its pools."""
+
+    def __init__(self) -> None:
+        from lucen.execution import dispatch, process_backend
+
+        self.dispatch = {
+            name: None if name == "_pool" else {}
+            for name in ("_pool", "_memo", "_scaling", "_probes", "_collected", "_stats")
+            if hasattr(dispatch, name)
+        }
+        self.process = {
+            name: {} if name == "_spawn_safety" else None
+            for name in ("_pool", "_warmup_ns", "_spawn_safety")
+            if hasattr(process_backend, name)
+        }
+
+    @contextmanager
+    def activate(self) -> Iterator[None]:
+        from lucen.execution import dispatch, process_backend
+
+        saved = []
+        for module, state in ((dispatch, self.dispatch), (process_backend, self.process)):
+            saved.append((module, state, {name: getattr(module, name) for name in state}))
+            for name, value in state.items():
+                setattr(module, name, value)
+        try:
+            yield
+        finally:
+            for module, state, previous in saved:
+                for name in state:
+                    state[name] = getattr(module, name)
+                    setattr(module, name, previous[name])
+
+    def close(self) -> None:
+        with self.activate():
+            shutdown()
 
 
 def measure(
@@ -152,22 +193,9 @@ def measure(
     then times. Costs paid once per process land in the warm-up, which is the
     right price for a block inside a long-running program.
     """
-    if regime not in (COLD, STEADY):
-        raise ValueError(f"unknown regime {regime!r}")
-    time.sleep(cool_s)
-    sample = Sample()
-    if regime == STEADY:
-        _reset(cold=False)
-        for _ in range(warmup):
-            run()
-    for _ in range(reps):
-        if regime == COLD:
-            _reset(cold=True)
-        t0 = time.perf_counter()
-        backend = run()
-        sample.times.append(time.perf_counter() - t0)
-        sample.backends.append(backend)
-    return sample
+    return measure_interleaved(
+        {"run": run}, regime=regime, reps=reps, warmup=warmup, cool_s=cool_s, gap_s=0.0
+    )["run"]
 
 
 def measure_interleaved(
@@ -195,20 +223,26 @@ def measure_interleaved(
         raise ValueError(f"unknown regime {regime!r}")
     time.sleep(cool_s)
     samples = {label: Sample() for label in runs}
-    if regime == STEADY:
-        _reset(cold=False)
-        for _ in range(warmup):
-            for run in runs.values():
-                run()
-    for _ in range(reps):
-        for label, run in runs.items():
-            if regime == COLD:
-                _reset(cold=True)
-            time.sleep(gap_s)
-            t0 = time.perf_counter()
-            backend = run()
-            samples[label].times.append(time.perf_counter() - t0)
-            samples[label].backends.append(backend)
+    states = {label: _RuntimeState() for label in runs}
+    try:
+        if regime == STEADY:
+            for _ in range(warmup):
+                for label, run in runs.items():
+                    with states[label].activate():
+                        run()
+        for _ in range(reps):
+            for label, run in runs.items():
+                with states[label].activate():
+                    if regime == COLD:
+                        _reset(cold=True)
+                    time.sleep(gap_s)
+                    t0 = time.perf_counter()
+                    backend = run()
+                    samples[label].times.append(time.perf_counter() - t0)
+                    samples[label].backends.append(backend)
+    finally:
+        for state in states.values():
+            state.close()
     return samples
 
 
