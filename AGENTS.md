@@ -31,7 +31,8 @@ for discussion is fine if it is labelled unverified; landing on one is not.
 
 ### Quality
 
-- ruff check, ruff format and mypy clean. Coverage at or above 85.
+- ruff check, ruff format and mypy clean.
+- Test coverage must always be above 95 percent.
 - Python 3.9 syntax floor: no match statements, no zip(strict=), no 3.10+
   typing forms.
 - No stubs, TODOs, placeholder returns or workaround hacks. Cut scope instead.
