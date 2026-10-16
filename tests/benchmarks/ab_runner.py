@@ -10,7 +10,9 @@ noisy with fallback reports.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -33,17 +35,21 @@ def main() -> int:
     # charge is amortised over the runs a block has had, so a block whose gain
     # only just clears the charge crosses over after several, not after one.
     parser.add_argument("--warmup", type=int, default=4)
+    parser.add_argument("--serve", action="store_true")
     args = parser.parse_args()
 
-    from lucen.execution import dispatch, process_backend
+    from lucen.execution import _accel, dispatch, process_backend
     from lucen.support import config
 
     config.set_active(config.Config())
+    imported = Path(sys.modules["lucen"].__file__).resolve().parent
+    expected = Path(os.environ["PYTHONPATH"]).resolve() / "lucen"
+    if imported != expected:
+        raise RuntimeError(f"Expected {expected}, imported {imported}")
     name, n, src, factory = WORKLOADS[args.workload]
     analysis, _, spec = build_spec(src)
     if spec is None:
-        print(json.dumps({"name": name, "skipped": True}))
-        return 0
+        raise RuntimeError(f"Workload {name} could not be compiled")
 
     backend = None if args.backend == "gate" else args.backend
 
@@ -58,6 +64,47 @@ def main() -> int:
     if args.regime == "steady":
         for _ in range(args.warmup):
             once()
+
+    if args.serve:
+        native = _accel._native
+        fingerprint = (
+            hashlib.sha256(Path(native.__file__).read_bytes()).hexdigest() if native else None
+        )
+        print(
+            json.dumps(
+                {
+                    "ready": True,
+                    "lucen": str(imported),
+                    "python": sys.version,
+                    "native": _accel.ACCELERATED,
+                    "fingerprint": fingerprint,
+                }
+            ),
+            flush=True,
+        )
+        try:
+            for line in sys.stdin:
+                if line.strip() == "stop":
+                    break
+                if line.strip() != "run":
+                    raise ValueError("Expected run or stop")
+                if args.regime == "cold":
+                    harness._reset(cold=True)
+                elapsed = once()
+                stats = list(dispatch.get_block_stats().values())
+                print(
+                    json.dumps(
+                        {
+                            "sample": elapsed,
+                            "backend": stats[-1]["backend"] if stats else "?",
+                        }
+                    ),
+                    flush=True,
+                )
+        finally:
+            dispatch.shutdown()
+            process_backend.shutdown()
+        return 0
 
     samples, backends = [], []
     for _ in range(args.reps):

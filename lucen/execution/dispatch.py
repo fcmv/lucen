@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import array
 import atexit
 import builtins
 import os
@@ -387,32 +386,6 @@ def _execute(spec, iterable, env, module_globals, force_backend, stats):
                 _commit_records(spec, plan, [probe_record], env, module_globals, gate)
             return _run_twin(spec, plan, env, module_globals, stats, start=probed_end)
 
-    if (
-        spec.artifact.buffer_fast_path
-        and backend == "thread"
-        and _direct_write_ready(spec, env, module_globals)
-    ):
-        try:
-            return _run_buffer_direct(
-                spec,
-                plan,
-                env,
-                module_globals,
-                gate,
-                workers,
-                deadline,
-                stats,
-                probe_record,
-                bounds,
-                probed_end,
-            )
-        except PreflightCheckError as exc:
-            # No workers: the direct path writes proven-disjoint, index-aligned
-            # slots, so replaying the range sequentially rewrites the same values.
-            raise_or_fallback(exc)
-            stats["fallback_runs"] += 1
-            return _run_twin(spec, plan, env, module_globals, stats, start=probed_end)
-
     rest = bounds[1:] if probed_end else bounds
     dispatched = plan.n - probed_end
     # a dispatch that also stands its pool up is timing the pool, not the body
@@ -526,6 +499,7 @@ def _run_chunk_set(
     timeout_s = max(0.0, deadline - time.monotonic()) if deadline is not None else None
     try:
         done, not_done = wait(futures, timeout=timeout_s, return_when=FIRST_EXCEPTION)
+        raised = any(f.exception() is not None for f in done)
     except BaseException:
         # Only the completed prefix is committed: an interrupted sequential run
         # leaves a prefix, never a scattered subset of the iterations.
@@ -536,7 +510,6 @@ def _run_chunk_set(
     # a non-empty not_done with nothing raised therefore means the wait elapsed,
     # which is the timeout. Deciding on that (rather than re-reading the clock
     # against the deadline the wait just reached) removes a scheduler-jitter race.
-    raised = any(f.exception() is not None for f in done)
     if not_done and deadline is not None and not raised:
         for fut in not_done:
             fut.cancel()
@@ -664,76 +637,6 @@ def _rebind(spec, plan, env, module_globals) -> tuple:
     return tuple(values)
 
 
-_BUFFER_TYPES: Tuple[type, ...] = (array.array, bytearray, memoryview)
-
-
-def _direct_write_ready(spec, env, module_globals) -> bool:
-    for slab_plan in spec.artifact.slabs:
-        try:
-            container = resolve_path(env, slab_plan.container)
-        except (KeyError, AttributeError):
-            return False
-        if not (type(container) is list or isinstance(container, _BUFFER_TYPES)):
-            return False
-    return True
-
-
-def _run_buffer_direct(
-    spec,
-    plan,
-    env,
-    module_globals,
-    gate,
-    workers,
-    deadline,
-    stats,
-    probe_record,
-    bounds,
-    probed_end,
-) -> Optional[tuple]:
-    _, seq_fn = spec.fns()
-    pool = _ensure_pool(max(workers, os.cpu_count() or 4))
-    stats["backend"] = "thread"
-    stats["workers"] = max(stats["workers"], min(workers, len(bounds)))
-    budget = threading.Semaphore(workers)
-    start = probed_end
-
-    if probe_record is not None:
-        _commit_records(spec, plan, [probe_record], env, module_globals, gate)
-
-    def job(a: int, b: int) -> None:
-        args = []
-        for p in spec.artifact.seq_params:
-            if p == "_plx_iter":
-                args.append(plan.sub_iter(a, b))
-            elif p == "_plx_skip":
-                args.append(SKIP)
-            else:
-                args.append(_value_of(p, env, module_globals))
-        with budget, nested_guard.dispatch_scope():
-            seq_fn(*args)
-
-    # start is either 0 or a chunk boundary the probe consumed whole, so dropping
-    # the chunks it already wrote leaves the rest aligned; no chunk straddles it
-    work = [(a, b) for a, b in bounds if b > start]
-    futures = _submit_all(pool, lambda _idx, a, b: job(a, b), list(enumerate(work)), spec)
-    try:
-        for fut in futures:
-            exc = fut.exception()
-            if exc is not None:
-                raise exc
-    except BaseException:
-        # This path writes straight into the caller's containers, so there is no
-        # slab to withhold; draining is what stops a worker writing into them
-        # after the interrupt has unwound the caller.
-        _drain(futures)
-        stats["interrupted_runs"] += 1
-        raise
-    stats["parallel_runs"] += 1
-    stats["chunks"] += len(work)
-    return _rebind(spec, plan, env, module_globals)
-
-
 def _run_twin(spec, plan, env, module_globals, stats, start=0) -> Optional[tuple]:
     stats["sequential_runs"] += 1
     stats["backend"] = stats["backend"] or "sequential"
@@ -817,6 +720,7 @@ def _memo_lookup(spec, n: int) -> Optional[float]:
 # in-place mutation to repeat, and a purity proof that was never waived.
 def _scaling_probe_ok(spec) -> bool:
     artifact = spec.artifact
+    trusted = config.active().trust_callables
     return (
         artifact.dense
         and not artifact.reductions
@@ -828,6 +732,9 @@ def _scaling_probe_ok(spec) -> bool:
         and all(p.kind != "dict" for p in artifact.slabs)
         and "trust" not in spec.clauses
         and not spec.trusted_names
+        and not any(
+            path in trusted or path.partition(".")[0] in trusted for path in spec.called_paths
+        )
     )
 
 

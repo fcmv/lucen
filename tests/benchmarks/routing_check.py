@@ -23,6 +23,7 @@ from lucen.execution.dispatch import execute
 from lucen.support import config
 
 BACKENDS = ("sequential", "thread", "process")
+STEADY_WARMUP = 12
 
 
 def _one_run(spec, analysis, factory, n, backend):
@@ -63,7 +64,9 @@ def _routing_row(spec, analysis, factory, n, regime, reps):
     """
     runs = {b: _one_run(spec, analysis, factory, n, b) for b in BACKENDS}
     runs["gate"] = _one_run(spec, analysis, factory, n, None)
-    samples = harness.measure_interleaved(runs, regime=regime, reps=reps)
+    samples = harness.measure_interleaved(
+        runs, regime=regime, reps=reps, warmup=STEADY_WARMUP if regime == harness.STEADY else 0
+    )
 
     flags = set()
     by_actual = {}
@@ -74,6 +77,8 @@ def _routing_row(spec, analysis, factory, n, regime, reps):
             by_actual[actual] = sample
         if sample.noisy:
             flags.add(f"{backend} spread {sample.spread:.1f}x")
+        if not sample.stable:
+            flags.add(f"{backend} changed backend mid-measurement")
 
     gate = samples["gate"]
     if gate.noisy:
@@ -153,11 +158,10 @@ def _print_routing(regime, rows) -> None:
     print()
 
 
-def _print_verdict(regime, rows) -> bool:
+def _print_verdict(regime, rows) -> int:
     mismatches = [r for r in rows if not _matched(r[1], r[2], r[3])]
     ties = [r for r in rows if r[3].settled_backend != r[2] and _matched(r[1], r[2], r[3])]
     flagged = [(r[0], r[4]) for r in rows if r[4]]
-    ok = not mismatches
     if mismatches:
         print(f"### Mismatches in the {regime} regime\n")
         for name, by_actual, fastest, gate, _ in mismatches:
@@ -184,7 +188,7 @@ def _print_verdict(regime, rows) -> bool:
         for name, notes in flagged:
             print(f"  {name}: {', '.join(notes)}")
         print()
-    return ok
+    return 2 if flagged else (1 if mismatches else 0)
 
 
 def _row(cols, widths):
@@ -200,6 +204,8 @@ def main() -> int:
     parser.add_argument("--regime", choices=[harness.COLD, harness.STEADY, "both"], default="both")
     parser.add_argument("--reps", type=int, default=11)
     args = parser.parse_args()
+    if args.reps < 1:
+        parser.error("reps must be positive")
 
     harness.require_repo_lucen()
     config.set_active(config.Config())
@@ -212,13 +218,15 @@ def main() -> int:
     for name, n, src, factory in WORKLOADS:
         analysis, _, spec = build_spec(src)
         if spec is None:
+            print(f"Missing benchmark artifact: {name}")
+            correctness_rows.append((name, dict.fromkeys(("seq", "thr", "proc", "gate"), False)))
             continue
         specs.append((name, n, factory, analysis, spec))
         correctness_rows.append((name, _correctness(spec, analysis, src, factory, n)))
     _print_correctness(correctness_rows)
 
     regimes = [harness.COLD, harness.STEADY] if args.regime == "both" else [args.regime]
-    all_ok = True
+    verdicts = []
     for regime in regimes:
         rows = []
         for name, n, factory, analysis, spec in specs:
@@ -227,7 +235,7 @@ def main() -> int:
             )
             rows.append((name, by_actual, fastest, gate, flags))
         _print_routing(regime, rows)
-        all_ok &= _print_verdict(regime, rows)
+        verdicts.append(_print_verdict(regime, rows))
 
     canary_after = harness.canary()
     harness.shutdown()
@@ -237,7 +245,12 @@ def main() -> int:
         print(f"UNUSABLE RUN: {complaint}")
         return 2
     correct = all(all(v.values()) for _, v in correctness_rows)
-    if correct and all_ok:
+    if not correct:
+        return 1
+    if 2 in verdicts:
+        print("INCONCLUSIVE: noisy or unsettled routing samples cannot establish a pass.")
+        return 2
+    if all(verdict == 0 for verdict in verdicts):
         print(
             "All workloads: the gate picked the fastest backend in every regime "
             "measured, and every backend is bit-identical to plain Python."

@@ -15,7 +15,7 @@ puts any drift on both sides equally, and scoring each side on its fastest
 sample takes the least-interfered reading rather than averaging the
 interference in.
 
-The baseline is materialised as a git worktree and only its `lucen` package is
+The baseline is materialised as a read-only snapshot and only its `lucen` package is
 used; the benchmark definitions come from this checkout either way, so the
 comparison isolates the package change rather than mixing in edits to the
 benchmarks themselves.
@@ -24,12 +24,18 @@ benchmarks themselves.
 from __future__ import annotations
 
 import argparse
+import io
 import json
+import math
+import queue
+import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
+import threading
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List
 
 import harness
 from bench import WORKLOADS
@@ -42,37 +48,152 @@ REPO = harness.REPO_ROOT
 SPEED_TOLERANCE = 1.15
 
 
-def _run(
-    repo: Path, workload: int, backend: str, regime: str, reps: int, warmup: int
-) -> Optional[dict]:
-    env = {"PYTHONPATH": str(repo)}
-    proc = subprocess.run(
-        [
-            sys.executable,
-            str(RUNNER),
-            "--workload",
-            str(workload),
-            "--backend",
-            backend,
-            "--regime",
-            regime,
-            "--reps",
-            str(reps),
-            "--warmup",
-            str(warmup),
-        ],
-        capture_output=True,
-        text=True,
-        env={**_base_env(), **env},
-        cwd=str(RUNNER.parent),
-    )
-    if proc.returncode != 0:
-        print(f"  runner failed ({repo.name}): {proc.stderr.strip().splitlines()[-1:]}")
-        return None
-    for line in reversed(proc.stdout.strip().splitlines()):
-        if line.startswith("{"):
-            return json.loads(line)
-    return None
+class _Runner:
+    def __init__(self, repo: Path, workload: int, regime: str, warmup: int):
+        self.stderr = tempfile.TemporaryFile(mode="w+", encoding="utf-8")
+        self.process = subprocess.Popen(
+            [
+                sys.executable,
+                str(RUNNER),
+                "--workload",
+                str(workload),
+                "--backend",
+                "gate",
+                "--regime",
+                regime,
+                "--warmup",
+                str(warmup),
+                "--serve",
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=self.stderr,
+            text=True,
+            env={**_base_env(), "PYTHONPATH": str(repo)},
+            cwd=str(RUNNER.parent),
+        )
+        self.messages = queue.Queue()
+
+        def read():
+            try:
+                for line in self.process.stdout:
+                    self.messages.put(line)
+            finally:
+                self.messages.put(None)
+
+        self.reader = threading.Thread(target=read, daemon=True)
+        self.reader.start()
+        try:
+            self.identity = self._receive()
+            if self.identity.get("ready") is not True:
+                raise RuntimeError("Runner did not become ready")
+            if Path(self.identity.get("lucen", "")).resolve() != (repo / "lucen").resolve():
+                raise RuntimeError("Runner imported the wrong checkout")
+            if (self.identity.get("python") != sys.version
+                    or type(self.identity.get("native")) is not bool
+                    or "fingerprint" not in self.identity
+                    or (self.identity["native"] and not self.identity["fingerprint"])):
+                raise RuntimeError("Runner did not verify its environment")
+        except BaseException:
+            self.close()
+            raise
+
+    def _receive(self):
+        try:
+            line = self.messages.get(timeout=120)
+        except queue.Empty:
+            raise RuntimeError("Benchmark runner timed out") from None
+        if line is None:
+            self.stderr.seek(0)
+            raise RuntimeError("Benchmark runner exited: " + self.stderr.read()[-2000:])
+        value = json.loads(line)
+        if not isinstance(value, dict):
+            raise RuntimeError("Invalid runner response")
+        return value
+
+    def sample(self):
+        self.process.stdin.write("run\n")
+        self.process.stdin.flush()
+        response = self._receive()
+        value = response.get("sample")
+        backend = response.get("backend")
+        if (
+            type(value) not in (int, float)
+            or not math.isfinite(value)
+            or value <= 0
+            or backend not in ("sequential", "thread", "process")
+        ):
+            raise RuntimeError("Invalid benchmark sample")
+        return value, backend
+
+    def close(self):
+        try:
+            if self.process.poll() is None:
+                try:
+                    self.process.stdin.write("stop\n")
+                    self.process.stdin.flush()
+                    self.process.wait(timeout=30)
+                except (OSError, subprocess.TimeoutExpired):
+                    self.process.kill()
+                    self.process.wait()
+        finally:
+            self.reader.join(timeout=1)
+            self.process.stdin.close()
+            self.process.stdout.close()
+            self.stderr.close()
+
+
+def _snapshot(revision: str, target: Path) -> None:
+    archive = subprocess.check_output(["git", "archive", revision, "lucen"], cwd=REPO)
+    with tarfile.open(fileobj=io.BytesIO(archive)) as bundle:
+        for member in bundle:
+            relative = Path(member.name)
+            if relative.is_absolute() or ".." in relative.parts or relative.parts[0] != "lucen":
+                raise RuntimeError("Unsafe baseline archive member")
+            destination = target / relative
+            if member.isdir():
+                destination.mkdir(parents=True, exist_ok=True)
+            elif member.isfile():
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                with bundle.extractfile(member) as stream:
+                    destination.write_bytes(stream.read())
+            else:
+                raise RuntimeError("Unsupported baseline archive member")
+    from lucen.execution import _accel
+
+    if _accel.ACCELERATED:
+        changed = subprocess.check_output(
+            ["git", "diff", revision, "HEAD", "--", "lucen_core"], cwd=REPO
+        )
+        dirty = subprocess.check_output(
+            ["git", "diff-files", "--name-only", "--", "lucen_core"], cwd=REPO
+        )
+        if changed or dirty:
+            raise RuntimeError("Native sources differ; compare with LUCEN_DISABLE_NATIVE=1")
+        extension = Path(_accel._native.__file__)
+        shutil.copy2(extension, target / "lucen" / extension.name)
+
+
+def _compare(base: Path, current: Path, workload: int, regime: str, reps: int, warmup: int):
+    b = _Runner(base, workload, regime, warmup)
+    try:
+        c = _Runner(current, workload, regime, warmup)
+        try:
+            for field in ("python", "native", "fingerprint"):
+                if b.identity.get(field) != c.identity.get(field):
+                    raise RuntimeError("Runner environments differ: " + field)
+            base_samples, current_samples = [], []
+            base_backend = current_backend = "?"
+            for _ in range(reps):
+                sample, base_backend = b.sample()
+                base_samples.append(sample)
+                sample, current_backend = c.sample()
+                current_samples.append(sample)
+            return base_samples, current_samples, base_backend, current_backend
+        finally:
+            c.close()
+    finally:
+        b.close()
 
 
 def _base_env() -> Dict[str, str]:
@@ -93,6 +214,8 @@ def main() -> int:
     parser.add_argument("--pairs", type=int, default=5, help="alternating A/B rounds")
     parser.add_argument("--warmup", type=int, default=12, help="executions before timing")
     args = parser.parse_args()
+    if args.reps < 1 or args.pairs < 1 or args.warmup < 0:
+        parser.error("reps and pairs must be positive; warmup must be nonnegative")
 
     harness.require_repo_lucen()
     canary_before = harness.canary()
@@ -100,47 +223,36 @@ def main() -> int:
     print(harness.describe(harness.environment(), canary_before))
     print(f"regime={args.regime}  {args.pairs} alternating rounds of {args.reps} reps\n")
 
-    worktree = Path(tempfile.mkdtemp(prefix="lucen-baseline-"))
-    subprocess.run(
-        ["git", "worktree", "add", "--detach", str(worktree), args.baseline],
-        cwd=str(REPO),
-        capture_output=True,
-        text=True,
-        check=True,
-    )
     try:
-        rows = []
-        for idx, (name, _n, _src, _factory) in enumerate(WORKLOADS):
-            base_samples: List[float] = []
-            cur_samples: List[float] = []
-            base_backend = cur_backend = "?"
-            for _ in range(args.pairs):
-                # alternate, so drift lands on both sides equally
-                b = _run(worktree, idx, "gate", args.regime, args.reps, args.warmup)
-                c = _run(REPO, idx, "gate", args.regime, args.reps, args.warmup)
-                if b is None or c is None or b.get("skipped") or c.get("skipped"):
-                    break
-                base_samples.extend(b["samples"])
-                cur_samples.extend(c["samples"])
-                base_backend, cur_backend = _settled(b["backends"]), _settled(c["backends"])
-            if not base_samples or not cur_samples:
-                print(f"  {name}: skipped")
-                continue
-            rows.append((name, base_samples, cur_samples, base_backend, cur_backend))
-
-        canary_after = harness.canary()
-        return _report(rows, canary_before, canary_after)
-    finally:
-        subprocess.run(
-            ["git", "worktree", "remove", "--force", str(worktree)],
-            cwd=str(REPO),
-            capture_output=True,
-            text=True,
-        )
-        subprocess.run(["git", "worktree", "prune"], cwd=str(REPO), capture_output=True, text=True)
+        with tempfile.TemporaryDirectory(prefix="lucen-baseline-") as directory:
+            baseline = Path(directory)
+            _snapshot(args.baseline, baseline)
+            rows = []
+            for idx, (name, _n, _src, _factory) in enumerate(WORKLOADS):
+                base_samples: List[float] = []
+                cur_samples: List[float] = []
+                for _ in range(args.pairs):
+                    b, c, base_backend, cur_backend = _compare(
+                        baseline, REPO, idx, args.regime, args.reps, args.warmup
+                    )
+                    base_samples.extend(b)
+                    cur_samples.extend(c)
+                rows.append((name, base_samples, cur_samples, base_backend, cur_backend))
+                print(f"Measured: {name}", flush=True)
+            return _report(rows, canary_before, harness.canary())
+    except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as exc:
+        print(f"UNUSABLE RUN: {exc}")
+        return 2
 
 
 def _report(rows, canary_before: float, canary_after: float) -> int:
+    if (
+        len(rows) != len(WORKLOADS)
+        or {row[0] for row in rows} != {row[0] for row in WORKLOADS}
+        or any(not row[1] or len(row[1]) != len(row[2]) for row in rows)
+    ):
+        print("UNUSABLE RUN: incomplete workload comparison")
+        return 2
     width = [20, 11, 11, 8, 12, 12, 8]
     print(
         _row(

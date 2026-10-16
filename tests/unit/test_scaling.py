@@ -150,6 +150,43 @@ def test_probe_refuses_anything_it_cannot_re_run(src):
     assert not dispatch._scaling_probe_ok(spec)
 
 
+@pytest.mark.parametrize("trusted", ["big", "helpers", "helpers.big"])
+def test_probe_refuses_config_trusted_helpers(trusted):
+    path = "helpers.big" if "." in trusted or trusted == "helpers" else "big"
+    _, spec = build(block([f"ys[i] = {path}(xs[i])"]))
+    config.set_active(config.Config(trust_callables=frozenset({trusted})))
+    assert not dispatch._scaling_probe_ok(spec)
+
+
+def test_unrelated_config_trust_does_not_disable_the_probe():
+    _, spec = dense_map()
+    config.set_active(config.Config(trust_callables=frozenset({"other"})))
+    assert dispatch._scaling_probe_ok(spec)
+
+
+def test_config_trust_skips_duplicated_work_during_dispatch(monkeypatch):
+    analysis, spec = dense_map()
+    n = 8000
+    config.set_active(config.Config(trust_callables=frozenset({"big"})))
+    dispatch._memo[spec.key] = (50_000.0, n, 0)
+    monkeypatch.setattr(dispatch, "_profitable", lambda *args: False)
+
+    def forbidden_probe(*args):
+        raise AssertionError("A waived helper must not be re-run")
+
+    monkeypatch.setattr(dispatch, "_measure_fraction", forbidden_probe)
+    calls = []
+
+    def big(value):
+        calls.append(value)
+        return value * 2 + 1
+
+    got = run(spec, analysis, {"xs": list(range(n)), "ys": [0] * n, "big": big})
+    assert calls == list(range(n))
+    assert got["ys"] == [v * 2 + 1 for v in range(n)]
+    assert dispatch.get_block_stats()[spec.key]["backend"] == "sequential"
+
+
 def test_probe_declines_a_block_too_small_to_pay_for_it(monkeypatch):
     analysis, spec = dense_map()
     n = 64
