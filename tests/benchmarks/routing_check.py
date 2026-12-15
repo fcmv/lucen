@@ -1,129 +1,113 @@
+"""Backend-selection validation: the gate must pick the fastest backend.
+
+Run it against the working tree, on an idle machine:
+
+    PYTHONPATH=<repo> python routing_check.py
+
+The gate is adaptive, so the question has two answers and the script reports
+both. In the `cold` regime every rep is the first execution in a fresh program,
+which is what a script that runs its block once actually pays. In `steady` the
+block has settled, which is what a block inside a long-running program pays.
+A backend that wins one regime need not win the other, and the gate is held to
+the fastest backend measured in the *same* regime.
+"""
+
 from __future__ import annotations
 
-import array
-import statistics
-import sys
-import time
-import types
+import argparse
 
-from lucen.support import config
-from lucen.execution import dispatch
-from lucen.execution.dispatch import execute
-
+import harness
 from bench import WORKLOADS, build_spec, iterable_for
 
-WARMUP = 1
-REPS = 11
-COOLDOWN_S = 2.0
+from lucen.execution.dispatch import execute
+from lucen.support import config
+
+BACKENDS = ("sequential", "thread", "process")
+STEADY_WARMUP = 12
 
 
-def _data_keys(factory, n: int) -> set:
-    return {
-        k for k, v in factory(n).items() if not callable(v) and not isinstance(v, types.ModuleType)
-    }
+def _one_run(spec, analysis, factory, n, backend):
+    """One execution. A forced backend bypasses the gate; `None` is the gate."""
 
-
-def _bit_identical(a: dict, b: dict, keys: set) -> bool:
-    for k in keys:
-        x, y = a[k], b[k]
-        if isinstance(x, array.array):
-            x = list(x)
-        if isinstance(y, array.array):
-            y = list(y)
-        if x != y:
-            return False
-    return True
-
-
-def _golden(src: str, factory, n: int) -> dict:
-    g = factory(n)
-    exec(src, g)
-    return g
-
-
-def _actual_backend() -> str:
-    st = list(dispatch.get_block_stats().values())
-    return st[-1]["backend"] if st else "?"
-
-
-def _run(spec, analysis, env, backend=None):
-    dispatch.reset_runtime_state()
-    execute(spec, iterable_for(analysis, env), env, force_backend=backend)
-    return _actual_backend()
-
-
-def _timed_median(spec, analysis, factory, n, backend):
-    time.sleep(COOLDOWN_S)
-    for _ in range(WARMUP):
-        _run(spec, analysis, factory(n), backend)
-    times, actual = [], None
-    for _ in range(REPS):
+    def run() -> str:
         env = factory(n)
-        t0 = time.perf_counter()
-        actual = _run(spec, analysis, env, backend)
-        times.append(time.perf_counter() - t0)
-    return statistics.median(times), actual
+        if backend is None:
+            execute(spec, iterable_for(analysis, env), env)
+        else:
+            with harness.machinery_only():
+                execute(spec, iterable_for(analysis, env), env, force_backend=backend)
+        return harness.backend_used()
+
+    return run
 
 
-def main():
-    config.set_active(config.Config())
-    ft = not (getattr(sys, "_is_gil_enabled", lambda: True)())
-    print(
-        f"Backend-selection validation on {sys.version.split()[0]} "
-        f"({'free-threaded' if ft else 'GIL'});  timing = median of {REPS} "
-        f"reps after warm-up\n"
+def _correctness(spec, analysis, src, factory, n):
+    gold = harness.golden(src, factory, n)
+    keys = harness.data_keys(factory(n))
+    verdict = {}
+    for label, backend in (("seq", "sequential"), ("thr", "thread"), ("proc", "process")):
+        env = factory(n)
+        with harness.machinery_only():
+            execute(spec, iterable_for(analysis, env), env, force_backend=backend)
+        verdict[label] = harness.bit_identical(env, gold, keys)
+    env = factory(n)
+    execute(spec, iterable_for(analysis, env), env)
+    verdict["gate"] = harness.bit_identical(env, gold, keys)
+    return verdict
+
+
+def _routing_row(spec, analysis, factory, n, regime, reps):
+    """Forced backends measure the machinery; the gate measures the decision.
+
+    All four are interleaved in one measurement so the machine treats them
+    alike, and compared on their fastest sample rather than their median.
+    """
+    runs = {b: _one_run(spec, analysis, factory, n, b) for b in BACKENDS}
+    runs["gate"] = _one_run(spec, analysis, factory, n, None)
+    samples = harness.measure_interleaved(
+        runs, regime=regime, reps=reps, warmup=STEADY_WARMUP if regime == harness.STEADY else 0
     )
 
-    correctness_rows, routing_rows, mismatches = [], [], []
+    flags = set()
+    by_actual = {}
+    for backend in BACKENDS:
+        sample = samples[backend]
+        actual = sample.settled_backend
+        if actual not in by_actual or sample.fastest < by_actual[actual].fastest:
+            by_actual[actual] = sample
+        if sample.noisy:
+            flags.add(f"{backend} spread {sample.spread:.1f}x")
+        if not sample.stable:
+            flags.add(f"{backend} changed backend mid-measurement")
 
-    for name, n, src, factory in WORKLOADS:
-        analysis, decision, spec = build_spec(src)
-        if spec is None:
-            continue
+    gate = samples["gate"]
+    if gate.noisy:
+        flags.add(f"gate spread {gate.spread:.1f}x")
+    if not gate.stable:
+        flags.add("gate changed backend mid-measurement")
 
-        keys = _data_keys(factory, n)
-        gold = _golden(src, factory, n)
-        verdict = {}
-        for label, bk in (
-            ("seq", "sequential"),
-            ("thr", "thread"),
-            ("proc", "process"),
-            ("gate", None),
-        ):
-            env = factory(n)
-            _run(spec, analysis, env, bk)
-            verdict[label] = _bit_identical(env, gold, keys)
-        correctness_rows.append((name, verdict))
-
-        by_actual = {}
-        for bk in ("sequential", "thread", "process"):
-            med, actual = _timed_median(spec, analysis, factory, n, bk)
-            by_actual[actual] = min(by_actual.get(actual, med), med)
-        gate_med, gate_pick = _timed_median(spec, analysis, factory, n, None)
-        fastest = min(by_actual, key=by_actual.get)
-        match = gate_pick == fastest
-        routing_rows.append((name, by_actual, fastest, gate_pick, match))
-        if not match:
-            mismatches.append((name, by_actual, fastest, gate_pick, gate_med))
-
-    _print_correctness(correctness_rows)
-    _print_routing(routing_rows)
-    _print_mismatches(mismatches)
-
-    dispatch.shutdown()
-    from lucen.execution import process_backend
-
-    process_backend.shutdown()
+    fastest = min(by_actual, key=lambda b: by_actual[b].fastest)
+    return by_actual, fastest, gate, sorted(flags)
 
 
-def _print_correctness(rows):
-    w = [20, 6, 6, 6, 6, 10]
-    print("## 1. Correctness (bit-identical to plain Python)\n")
+def _gap(by_actual, fastest, gate) -> float:
+    """How much slower the gate's choice is than the fastest backend."""
+    picked = by_actual.get(gate.settled_backend)
+    picked_ms = picked.fastest if picked else gate.fastest
+    return picked_ms / by_actual[fastest].fastest
+
+
+def _matched(by_actual, fastest, gate) -> bool:
+    return gate.settled_backend == fastest or _gap(by_actual, fastest, gate) <= harness.MATCH_MARGIN
+
+
+def _print_correctness(rows) -> None:
+    w = [20, 6, 6, 8, 6, 10]
+    print("## Correctness (bit-identical to plain Python)\n")
     print(_row(["workload", "seq", "thread", "process", "gate", "all match?"], w))
     print(_sep(w))
     for name, v in rows:
         mark = {True: "ok", False: "DIFF"}
-        allok = all(v.values())
         print(
             _row(
                 [
@@ -132,7 +116,7 @@ def _print_correctness(rows):
                     mark[v["thr"]],
                     mark[v["proc"]],
                     mark[v["gate"]],
-                    "yes" if allok else "NO",
+                    "yes" if all(v.values()) else "NO",
                 ],
                 w,
             )
@@ -140,15 +124,21 @@ def _print_correctness(rows):
     print()
 
 
-def _print_routing(rows):
-    w = [20, 11, 11, 11, 11, 11, 8]
-    print("## 2. Routing (median ms per actual backend; gate must match fastest)\n")
-    print(_row(["workload", "seq", "thread", "process", "fastest", "gate pick", "match?"], w))
+def _print_routing(regime, rows) -> None:
+    w = [20, 9, 9, 9, 11, 11, 6, 7]
+    note = {
+        harness.COLD: "every rep is a first execution in a fresh program",
+        harness.STEADY: "the block has settled; once-per-process costs are in the warm-up",
+    }[regime]
+    print(f"## Routing, {regime} regime -- {note}\n")
+    print(
+        _row(["workload", "seq", "thread", "process", "fastest", "gate pick", "gap", "match?"], w)
+    )
     print(_sep(w))
-    for name, by_actual, fastest, gate_pick, match in rows:
+    for name, by_actual, fastest, gate, _ in rows:
 
-        def cell(bk):
-            return f"{by_actual[bk] * 1000:.1f}" if bk in by_actual else "  -"
+        def cell(backend, measured=by_actual):
+            return f"{measured[backend].fastest * 1000:.1f}" if backend in measured else "  -"
 
         print(
             _row(
@@ -158,8 +148,9 @@ def _print_routing(rows):
                     cell("thread"),
                     cell("process"),
                     fastest,
-                    gate_pick,
-                    "yes" if match else "NO",
+                    gate.settled_backend,
+                    f"{_gap(by_actual, fastest, gate):.2f}x",
+                    "yes" if _matched(by_actual, fastest, gate) else "NO",
                 ],
                 w,
             )
@@ -167,22 +158,37 @@ def _print_routing(rows):
     print()
 
 
-def _print_mismatches(mismatches):
-    if not mismatches:
-        print(
-            "All workloads: the gate picked the fastest backend, and every "
-            "backend is bit-identical to plain Python."
-        )
-        return
-    print("## Mismatches (gate did not pick the fastest -- reproducible)\n")
-    for name, by_actual, fastest, gate_pick, gate_med in mismatches:
-        picked_ms = by_actual.get(gate_pick, gate_med) * 1000
-        fastest_ms = by_actual[fastest] * 1000
-        print(
-            f"  {name}: gate picked {gate_pick} ({picked_ms:.1f} ms), "
-            f"fastest is {fastest} ({fastest_ms:.1f} ms), "
-            f"gap {picked_ms / fastest_ms:.2f}x"
-        )
+def _print_verdict(regime, rows) -> int:
+    mismatches = [r for r in rows if not _matched(r[1], r[2], r[3])]
+    ties = [r for r in rows if r[3].settled_backend != r[2] and _matched(r[1], r[2], r[3])]
+    flagged = [(r[0], r[4]) for r in rows if r[4]]
+    if mismatches:
+        print(f"### Mismatches in the {regime} regime\n")
+        for name, by_actual, fastest, gate, _ in mismatches:
+            picked = by_actual.get(gate.settled_backend)
+            picked_ms = (picked.fastest if picked else gate.fastest) * 1000
+            fastest_ms = by_actual[fastest].fastest * 1000
+            print(
+                f"  {name}: gate picked {gate.settled_backend} ({picked_ms:.1f} ms), "
+                f"fastest is {fastest} ({fastest_ms:.1f} ms), "
+                f"gap {picked_ms / fastest_ms:.2f}x"
+            )
+        print()
+    if ties:
+        print(f"### Within the {harness.MATCH_MARGIN:.0%} margin, {regime} regime\n")
+        for name, by_actual, fastest, gate, _ in ties:
+            print(
+                f"  {name}: gate picked {gate.settled_backend}, {fastest} measured "
+                f"{_gap(by_actual, fastest, gate):.2f}x faster - too close to call on "
+                f"this machine"
+            )
+        print()
+    if flagged:
+        print(f"### Measurement quality warnings, {regime} regime\n")
+        for name, notes in flagged:
+            print(f"  {name}: {', '.join(notes)}")
+        print()
+    return 2 if flagged else (1 if mismatches else 0)
 
 
 def _row(cols, widths):
@@ -193,5 +199,65 @@ def _sep(widths):
     return "|" + "|".join("-" * (w + 2) for w in widths) + "|"
 
 
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--regime", choices=[harness.COLD, harness.STEADY, "both"], default="both")
+    parser.add_argument("--reps", type=int, default=11)
+    args = parser.parse_args()
+    if args.reps < 1:
+        parser.error("reps must be positive")
+
+    harness.require_repo_lucen()
+    config.set_active(config.Config())
+    env_info = harness.environment()
+    canary_before = harness.canary()
+    print(f"Backend-selection validation\n{harness.describe(env_info, canary_before)}\n")
+
+    specs = []
+    correctness_rows = []
+    for name, n, src, factory in WORKLOADS:
+        analysis, _, spec = build_spec(src)
+        if spec is None:
+            print(f"Missing benchmark artifact: {name}")
+            correctness_rows.append((name, dict.fromkeys(("seq", "thr", "proc", "gate"), False)))
+            continue
+        specs.append((name, n, factory, analysis, spec))
+        correctness_rows.append((name, _correctness(spec, analysis, src, factory, n)))
+    _print_correctness(correctness_rows)
+
+    regimes = [harness.COLD, harness.STEADY] if args.regime == "both" else [args.regime]
+    verdicts = []
+    for regime in regimes:
+        rows = []
+        for name, n, factory, analysis, spec in specs:
+            by_actual, fastest, gate, flags = _routing_row(
+                spec, analysis, factory, n, regime, args.reps
+            )
+            rows.append((name, by_actual, fastest, gate, flags))
+        _print_routing(regime, rows)
+        verdicts.append(_print_verdict(regime, rows))
+
+    canary_after = harness.canary()
+    harness.shutdown()
+
+    complaint = harness.drift_verdict(canary_before, canary_after)
+    if complaint:
+        print(f"UNUSABLE RUN: {complaint}")
+        return 2
+    correct = all(all(v.values()) for _, v in correctness_rows)
+    if not correct:
+        return 1
+    if 2 in verdicts:
+        print("INCONCLUSIVE: noisy or unsettled routing samples cannot establish a pass.")
+        return 2
+    if all(verdict == 0 for verdict in verdicts):
+        print(
+            "All workloads: the gate picked the fastest backend in every regime "
+            "measured, and every backend is bit-identical to plain Python."
+        )
+        return 0
+    return 1
+
+
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

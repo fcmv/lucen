@@ -50,6 +50,12 @@ def _wl(header, body, clauses=""):
     return head + f"\n{header}\n" + "\n".join("    " + b for b in body) + "\n# LUCEN END\n"
 
 
+# 64 KiB, not 4: a block small enough to pickle cheaply leaves the process
+# backend competitive, and the workload then exercises the promotion path
+# without ever showing why it exists.
+_GIL_BLOCK_BYTES = 64 * 1024
+_GIL_BLOCK = bh.pseudo_random_block(_GIL_BLOCK_BYTES)
+
 WORKLOADS = [
     (
         "light map",
@@ -103,6 +109,20 @@ WORKLOADS = [
         lambda n: {
             "xs": array.array("d", [float(k) for k in range(n)]),
             "ys": array.array("d", bytes(8 * n)),
+        },
+    ),
+    (
+        "gil-releasing map",
+        400,
+        _wl("for i in range(len(xs)):", ["ys[i] = squeeze(xs[i])"]),
+        lambda n: {
+            # rotations of one block: distinct objects, so the process backend
+            # pays a real per-element transfer instead of pickle's memo
+            "xs": [
+                _GIL_BLOCK[k % 4096 :] + _GIL_BLOCK[: k % 4096] for k in range(n)
+            ],
+            "ys": [b""] * n,
+            "squeeze": bh.squeeze,
         },
     ),
     (

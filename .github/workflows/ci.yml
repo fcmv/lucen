@@ -44,7 +44,7 @@ jobs:
   test:
     name: test (py${{ matrix.python }}, ${{ matrix.os }})
     needs: fast-checks
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.python == '3.9' && matrix.os == 'ubuntu-latest' && 'ubuntu-24.04' || matrix.os }}
     strategy:
       fail-fast: false
       matrix:
@@ -241,7 +241,7 @@ jobs:
   bare-install:
     name: bare install (py${{ matrix.python }}, ${{ matrix.wheel }} wheel)
     needs: fast-checks
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.python == '3.9' && 'ubuntu-24.04' || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix:
