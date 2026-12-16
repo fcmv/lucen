@@ -8,36 +8,18 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
-- The profitability gate measures how much of a loop body runs outside the GIL
-  instead of assuming a body scales with the worker count. A dense map whose
-  body releases the GIL is promoted from the process backend to threads on a
-  GIL build, and a block that is pinned to threads by its shape stops
-  parallelizing once it has been observed not to scale. An unmeasured body
-  keeps the previous projection, results are unchanged on every path, and the
-  routing check still selects the fastest backend on every benchmark workload,
-  in both the regimes it measures. On the matrix's GIL-releasing map the gate
-  moves from process to threads: 771 ms to 133 ms on a first execution, 135 ms
-  to 78 ms once settled.
+- The profitability gate measures thread and process scaling separately.
+  Dense maps that release the GIL can switch from processes to threads.
+  Promotion respects the thread limit and skips the completed probe prefix.
   See [ADR 0015](docs/adr/0015-thread-scaling-is-measured-not-assumed.md).
-- The profitability gate charges for building the process pool when no pool is
-  standing. A dispatch that has to start a worker interpreter per core and
-  re-import the program in each one was previously judged as though the workers
-  already existed, which on a spawn platform understated its cost by roughly ten
-  times. The charge is measured after this process has built a pool once, seeded
-  from the start method before that, amortized over the executions a block has
-  already had, and zero once a pool exists. A block that runs once no longer
-  routes to processes it cannot pay for; a block that runs repeatedly reaches
-  the same routing it had before, a few executions later. On a first execution
-  this is the largest effect in the release: medium map runs 2.3x faster and
-  nested heavy 4.8x faster, both now staying sequential rather than building a
-  pool that costs more than the work. Neither changes once settled.
-- The gate no longer assumes a process dispatch removes `1 - 1/W` of a block's
-  serial time, where `W` counts the pool's workers. On a hybrid or SMT part
-  those are not all cores that run one at full speed: a measured dispatch
-  reached 5.78x where the assumption implies 10.46x. A process dispatch now
-  carries its own measured scaling, held separately from the thread
-  measurement, since neither predicts the other. A single-worker pool is also
-  no longer credited with removing half the serial time.
+- Cold process dispatches include the cost of starting a pool. A successful
+  startup measurement is reusable for five minutes with the same effective
+  worker count and start method. Other configurations use the startup estimate
+  until measured. An existing pool incurs no startup charge.
+
+### Fixed
+
+- Threaded maps preserve the sequential output prefix when an iteration raises.
 
 ### Documentation
 

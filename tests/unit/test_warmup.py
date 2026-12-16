@@ -28,6 +28,12 @@ from lucen.support.errors import (
 )
 
 
+@pytest.fixture
+def _free_pool_warmup(monkeypatch):
+    monkeypatch.setattr(process_backend, "_warmup_ns", None)
+    monkeypatch.setattr(process_backend.os, "cpu_count", lambda: 8)
+
+
 @pytest.fixture(autouse=True)
 def _clean_state():
     set_errors_mode(ErrorsMode.REPORT)
@@ -115,9 +121,58 @@ def test_prior_runs_counts_completed_executions():
 # --- the measurement ---------------------------------------------------------
 
 
-def test_the_measurement_replaces_the_seed(monkeypatch):
-    monkeypatch.setattr(process_backend, "_warmup_ns", 123_000_000.0)
+@pytest.mark.parametrize("stop", ["shutdown", "_recycle"])
+def test_matching_startup_sample_expires_after_pool_stop(monkeypatch, stop):
+    from concurrent.futures import Future
+    from types import SimpleNamespace
+
+    class Pool:
+        def __init__(self, max_workers):
+            assert max_workers == 8
+
+        def submit(self, *args):
+            future = Future()
+            future.set_result(None)
+            return future
+
+        def shutdown(self, **kwargs):
+            assert kwargs["wait"] == (stop == "shutdown")
+
+    now = 10
+    ticks = iter([0, 133_000_000])
+    clock = SimpleNamespace(
+        monotonic_ns=lambda: now, perf_counter_ns=lambda: next(ticks), sleep=lambda _: None
+    )
+    monkeypatch.setattr(process_backend, "time", clock)
+    monkeypatch.setattr(process_backend, "_pool", None)
+    monkeypatch.setattr(process_backend, "ProcessPoolExecutor", Pool)
+    monkeypatch.setattr(process_backend, "_start_method", lambda: "spawn")
+    process_backend._ensure_pool(16)
+    getattr(process_backend, stop)()
+    now += process_backend._STARTUP_TTL_NS - 1
     assert process_backend.warmup_ns(8) == 123_000_000.0
+    assert process_backend.warmup_ns(4) == costmodel.warmup_seed_ns(4, spawn=True)
+    monkeypatch.setattr(process_backend, "_start_method", lambda: "fork")
+    assert process_backend.warmup_ns(8) == costmodel.warmup_seed_ns(8, spawn=False)
+    monkeypatch.setattr(process_backend, "_start_method", lambda: "spawn")
+    now += 1
+    assert process_backend.warmup_ns(8) == costmodel.warmup_seed_ns(8, spawn=True)
+
+
+def test_failed_ping_does_not_supply_a_startup_sample(monkeypatch):
+    from concurrent.futures import Future
+    from types import SimpleNamespace
+
+    failed = Future()
+    failed.set_exception(RuntimeError("worker failed"))
+    pool = SimpleNamespace(submit=lambda *args: failed)
+    monkeypatch.setattr(process_backend, "_pool", None)
+    monkeypatch.setattr(process_backend, "ProcessPoolExecutor", lambda **kwargs: pool)
+    monkeypatch.setattr(
+        process_backend, "_warmup_ns", process_backend._StartupSample(2, "spawn", 1, 5)
+    )
+    process_backend._ensure_pool(2)
+    assert process_backend._warmup_ns is None
 
 
 def test_an_unbuilt_pool_falls_back_to_the_seed(monkeypatch):

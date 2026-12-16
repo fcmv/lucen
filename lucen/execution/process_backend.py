@@ -13,7 +13,7 @@ import time
 import types
 from concurrent.futures import FIRST_EXCEPTION, ProcessPoolExecutor, wait
 from concurrent.futures.process import BrokenProcessPool
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 from lucen.execution.runtime import SKIP
 from lucen.support import costmodel
@@ -24,9 +24,18 @@ from lucen.support.errors import (
     report_fallback,
 )
 
+
+class _StartupSample(NamedTuple):
+    workers: int
+    method: str
+    expires_ns: int
+    cost_ns: float
+
+
 _pool: Optional[ProcessPoolExecutor] = None
 _pool_lock = threading.Lock()
-_warmup_ns: Optional[float] = None
+_warmup_ns: Optional[_StartupSample] = None
+_STARTUP_TTL_NS = 300_000_000_000
 
 _WARM_PING_S = 0.01
 
@@ -38,8 +47,15 @@ def _ensure_pool(workers: int) -> ProcessPoolExecutor:
             size = min(workers, os.cpu_count() or 4)
             t0 = time.perf_counter_ns()
             _pool = ProcessPoolExecutor(max_workers=size)
-            _warm(_pool, size)
-            _warmup_ns = max(float(time.perf_counter_ns() - t0) - _WARM_PING_S * 1e9, 0.0)
+            _warmup_ns = None
+            if _warm(_pool, size):
+                elapsed = time.perf_counter_ns() - t0
+                _warmup_ns = _StartupSample(
+                    size,
+                    _start_method(),
+                    time.monotonic_ns() + _STARTUP_TTL_NS,
+                    max(elapsed - _WARM_PING_S * 1e9, 0.0),
+                )
             atexit.register(shutdown)
         return _pool
 
@@ -48,11 +64,12 @@ def _ensure_pool(workers: int) -> ProcessPoolExecutor:
 # up is only visible by putting work in it. The ping occupies each worker long
 # enough that the next submit has to start another rather than reuse an idle
 # one; its own duration is subtracted from what the pool is charged for.
-def _warm(pool: ProcessPoolExecutor, size: int) -> None:
+def _warm(pool: ProcessPoolExecutor, size: int) -> bool:
     try:
-        wait([pool.submit(time.sleep, _WARM_PING_S) for _ in range(size)])
+        done, _ = wait([pool.submit(time.sleep, _WARM_PING_S) for _ in range(size)])
+        return all(future.exception() is None for future in done)
     except Exception:  # noqa: BLE001 - a pool that cannot warm will fail loudly at dispatch
-        pass
+        return False
 
 
 def pool_is_up() -> bool:
@@ -62,20 +79,26 @@ def pool_is_up() -> bool:
 def warmup_ns(workers: int) -> float:
     """What the next dispatch pays if it has to stand the pool up.
 
-    Measured once this process has built a pool, seeded from the start method
-    before that. A recycle drops the pool but keeps the measurement, so the
-    dispatch that rebuilds it is charged what the last build actually cost.
+    A recycle retains the last successful build cost for a matching pool
+    until the sample expires. Reads never extend its lifetime.
     """
-    if _warmup_ns is not None:
-        return _warmup_ns
-    spawn = _start_method() == "spawn"
-    return costmodel.warmup_seed_ns(min(workers, os.cpu_count() or 4), spawn)
+    size = min(workers, os.cpu_count() or 4)
+    method = _start_method()
+    sample = _warmup_ns
+    if (
+        sample is not None
+        and sample.workers == size
+        and sample.method == method
+        and time.monotonic_ns() < sample.expires_ns
+    ):
+        return sample.cost_ns
+    return costmodel.warmup_seed_ns(size, method == "spawn")
 
 
 def _start_method() -> str:
     method = multiprocessing.get_start_method(allow_none=True)
     if method is None:
-        return "spawn" if sys.platform in ("win32", "darwin") else "fork"
+        return multiprocessing.get_all_start_methods()[0]
     return method
 
 

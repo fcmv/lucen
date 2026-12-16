@@ -15,7 +15,7 @@ _GRAALPY = sys.implementation.name == "graalpy"
 def _free_pool_warmup(monkeypatch):
     from lucen.execution import process_backend
 
-    monkeypatch.setattr(process_backend, "_warmup_ns", 0.0)
+    monkeypatch.setattr(process_backend, "warmup_ns", lambda workers: 0.0)
 
 
 # These tests assert CPython implementation details (bytecode shape via `dis`,
