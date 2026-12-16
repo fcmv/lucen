@@ -538,12 +538,15 @@ def _run_chunk_set(
         raise exc
 
     if not_done:
-        for fut in not_done:
-            fut.cancel()
-        finished, _ = wait([f for f in not_done if not f.cancelled()])
-        done |= finished
+        # Submission order defines the prefix even when a later chunk fails first.
+        for idx, fut in enumerate(futures, start=1):
+            if fut in done and fut.exception() is not None:
+                for later in futures[idx:]:
+                    later.cancel()
+                break
+        wait([f for f in futures if not f.cancelled()])
 
-    records = [_record_of(f) for f in done if not f.cancelled()]
+    records = [_record_of(f) for f in futures if not f.cancelled()]
     first_error = None
     errored = sorted((r for r in records if r.error is not None), key=lambda r: r.idx)
     if errored:

@@ -40,6 +40,46 @@ def _completed_out_of_order(pool, job, items, spec):
     return futures
 
 
+def test_later_failure_cannot_cancel_the_queued_prefix(monkeypatch):
+    source = (
+        "# LUCEN START calibrate=false, backend=thread(pool_size=2, chunks=4)\n"
+        "for i in range(len(xs)):\n    ys[i] = 100 // xs[i]\n# LUCEN END\n"
+    )
+    spec = build(source)
+    queued = []
+    real_wait = dispatch.wait
+
+    def submit(pool, job, items, spec):
+        for idx, (a, b) in items:
+            queued.append((Future(), job, (idx, a, b)))
+        return [entry[0] for entry in queued]
+
+    def finish(index):
+        future, job, args = queued[index]
+        if future.set_running_or_notify_cancel():
+            try:
+                future.set_result(job(*args))
+            except BaseException as exc:
+                future.set_exception(exc)
+
+    def ordered_wait(futures, **kwargs):
+        if "return_when" in kwargs:
+            finish(2)
+        else:
+            finish(0)
+            finish(1)
+            assert queued[3][0].cancelled()
+        return real_wait(futures, **kwargs)
+
+    monkeypatch.setattr(dispatch, "_submit_all", submit)
+    monkeypatch.setattr(dispatch, "wait", ordered_wait)
+    env = {"xs": [2] * 40, "ys": [-1] * 40}
+    env["xs"][25] = 0
+    with pytest.raises(ZeroDivisionError):
+        dispatch.execute(spec, range(40), env, force_backend="thread")
+    assert env["ys"] == [50] * 25 + [-1] * 15
+
+
 @pytest.mark.parametrize(
     "backend,reverse",
     [
