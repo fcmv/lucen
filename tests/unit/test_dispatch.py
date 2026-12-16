@@ -818,16 +818,15 @@ def test_sequential_reduction_rebinds_every_accumulator():
     assert result == (99, 100, 152.0)
 
 
-def test_buffer_direct_after_a_probe_skips_the_chunk_already_written(monkeypatch):
-    # The direct path writes into the caller's buffer, so the chunk the probe
-    # already wrote must be dropped from the work list rather than written twice.
+def test_buffer_map_after_a_probe_skips_the_chunk_already_written(monkeypatch):
+    # The twin probe already wrote its chunk; dispatch must not replay it.
     src = block(
         ["ys[i] = xs[i] * 3"],
         header="for i in range(len(xs)):",
         clauses="backend=thread(pool_size=2, chunks=4)",
     )
     _, spec = build(src)
-    assert spec.artifact.buffer_fast_path, "this block no longer takes the direct path"
+    assert spec.artifact.buffer_fast_path, "this block is no longer a buffer map"
     monkeypatch.setattr(dispatch, "_profitable", lambda *a, **k: True)
     n = 4000
     env = {"xs": list(range(n)), "ys": [0] * n}
@@ -1179,7 +1178,7 @@ def test_chunk_errors_propagate_in_iteration_order():
     assert all(env["seen"][i] == 100 for i in committed)
 
 
-def test_buffer_direct_sizes_a_pool_without_a_core_count(monkeypatch):
+def test_buffer_map_sizes_a_pool_without_a_core_count(monkeypatch):
     dispatch.shutdown()
     monkeypatch.setattr(dispatch.os, "cpu_count", lambda: None)
     src = block(
@@ -1375,7 +1374,7 @@ def test_probe_measures_only_what_is_left_to_run(monkeypatch):
     _, spec = build(src)
     seen: list = []
 
-    def record_remaining(spec_, t_ns, remaining, workers, n_chunks, backend):
+    def record_remaining(spec_, t_ns, remaining, *rest, **kw):
         seen.append(remaining)
         return False
 
@@ -1430,7 +1429,7 @@ def test_a_parallel_join_accumulates_its_chunks():
     assert stats["chunks"] == 8
 
 
-def test_the_buffer_direct_path_accumulates_its_chunks():
+def test_the_buffer_map_path_accumulates_its_chunks():
     src = block(
         ["ys[i] = xs[i] * 3"],
         header="for i in range(len(xs)):",
@@ -1534,7 +1533,9 @@ def test_the_free_threaded_promotion_reaches_the_cost_model(monkeypatch):
     monkeypatch.setattr(
         dispatch,
         "_profitable",
-        lambda spec_, t_ns, remaining, workers, n_chunks, backend: seen.append(backend) or True,
+        lambda spec_, t_ns, remaining, workers, n_chunks, backend, *rest, **kw: (
+            seen.append(backend) or True
+        ),
     )
     env = {"xs": list(range(n)), "ys": [0] * n, "big": lambda v: v * 2 + 1}
     execute(spec, range(n), env)
@@ -1556,26 +1557,6 @@ def test_a_chunk_set_sizes_a_pool_without_a_core_count(monkeypatch):
     execute(spec, range(n), env, force_backend="thread")
     assert env["seen"] == {i: i * 2 for i in range(n)}
     assert dispatch._pool._max_workers == 4
-
-
-def test_direct_write_ready_refuses_anything_but_a_list_or_a_buffer():
-    # The direct path writes into the caller's container by index, which only a
-    # real list or a buffer supports without going through a user __setitem__.
-    import array
-
-    src = block(["ys[i] = xs[i]"], header="for i in range(len(xs)):", clauses="calibrate=false")
-    _, spec = build(src)
-    xs = [1, 2, 3, 4]
-    assert dispatch._direct_write_ready(spec, {"xs": xs, "ys": [0] * 4}, None) is True
-    assert dispatch._direct_write_ready(spec, {"xs": xs, "ys": array.array("i", [0] * 4)}, None)
-
-    class Subclass(list):
-        pass
-
-    assert dispatch._direct_write_ready(spec, {"xs": xs, "ys": Subclass([0] * 4)}, None) is False
-    assert dispatch._direct_write_ready(spec, {"xs": xs, "ys": {}}, None) is False
-    # a name the caller never bound cannot be written into either
-    assert dispatch._direct_write_ready(spec, {"xs": xs}, None) is False
 
 
 class _Accumulator:
@@ -1637,7 +1618,7 @@ def test_repeated_interrupts_accumulate_on_the_chunk_set_path(monkeypatch):
     assert stats["interrupted_runs"] == 2
 
 
-def test_repeated_interrupts_accumulate_on_the_direct_path(monkeypatch):
+def test_repeated_interrupts_accumulate_on_the_buffer_map_path(monkeypatch):
     import concurrent.futures as cf
 
     src = block(

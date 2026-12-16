@@ -433,5 +433,8 @@ def test_per_task_deadline_shipped_only_when_requested():
     _, timed_spec = build(timed_src)
     assert timed_spec.artifact.per_task_deadline is True
     env = {"xs": list(range(600)), "ys": [0] * 600}
+    # Exercise both payloads on the same pool, outside interpreter startup.
+    untimed, _, _ = run(plain, env)
+    assert untimed["ys"] == golden(plain, env)["ys"]
     p, _, _ = run(timed_src, env)
     assert p["ys"] == golden(timed_src, env)["ys"]

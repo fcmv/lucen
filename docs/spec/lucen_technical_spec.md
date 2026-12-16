@@ -687,16 +687,45 @@ Two estimators and a memo, invisible to output.
 - **Runtime probe:** chunk 0 is measured. Let `t` be measured per-iteration
   cost, `R` the remaining iterations, `W` workers, `O(k)` the dispatch and
   commit overhead for `k` chunks: dispatch the rest iff
-  `t * R * (1 - 1/W) > O(chunks(R))`, else finish sequentially and report
+  `t * R * S(W) > O(chunks(R))`, else finish sequentially and report
   `PARALLEL_UNPROFITABLE`. The cost model costs the backend the interpreter
   will actually use (§5.6.1), weighing per-element pickle overhead on a GIL
   build so light million-element loops stay sequential while CPU-bound work
   routes to PROCESS.
+- **Scaling term `S(W)`:** the share of serial time `W` workers remove. Absent
+  a measurement it is `1 - 1/W`, which assumes every worker is a core that runs
+  one at full speed; `W` comes from the pool size, so on a hybrid or SMT part
+  that assumption is optimistic. With a measured parallel fraction `p` it is
+  Amdahl's law at that fraction, `1 - ((1-p) + p/W)`, so a body that never
+  yields the GIL projects no gain however many workers are dispatched, and a
+  pool of one projects none at all. `p` is held per block *and backend*: a
+  THREAD fraction and a PROCESS fraction never substitute for each other. A
+  THREAD fraction comes from a slice of the body timed on one worker and again
+  on two -- confined to blocks where re-running the slice is unobservable (a
+  dense map, no reduction, no in-place mutation, no waived purity proof,
+  results discarded) -- or from the realized speedup of a finished THREAD
+  dispatch. A PROCESS fraction comes only from a finished PROCESS dispatch,
+  since nothing measurable in the parent predicts how many workers the host can
+  really run at once. A measured THREAD fraction also promotes a PROCESS-routed
+  block to THREAD on a GIL build, mirroring the free-threaded promotion in
+  §5.6.1; an explicit `backend=` is never promoted (ADR 0015).
 - **Twin-probe for pure maps.** A pure map (list slabs, no reductions) is
   probed on the sequential twin itself, which writes output in place, so chunk
   0 needs no private slab and no commit copy. Reductions keep the
   chunk-function probe (their twin is functional, not in-place). This removes
   the probe's double-write on the case that most often ends up sequential.
+- **Pool warm-up:** `O(k)` prices a dispatch into a pool that already exists.
+  The dispatch that builds one also pays an interpreter start and a re-import of
+  the program in every worker, which on a spawn platform is an order of
+  magnitude more than the rest of the overhead put together. A PROCESS decision
+  taken while no pool is standing therefore carries that build cost as well:
+  measured once this process has built a pool, seeded from the start method
+  before that, and zero as soon as a pool exists. The charge is divided by the
+  number of executions the block has already had, because the pool outlives the
+  execution that builds it -- charging one execution the whole cost would
+  decline the block, leaving the pool unbuilt and the next execution charged
+  again, so a block that repays the pool in a few runs would never reach them. A
+  recycle (§7) drops the pool and re-arms the charge at the measured figure.
 - **Calibration memo:** per block, `t` and the decision are memoized;
   subsequent calls skip the probe while the memo is fresh, refreshing on a call
   count or on an iteration-count regime change.

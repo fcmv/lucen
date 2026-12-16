@@ -73,7 +73,7 @@ def test_dag_block_not_buffer_eligible():
 
 
 @pytest.mark.parametrize("typecode", ["d", "f"])
-def test_array_output_direct_write_matches_sequential(typecode):
+def test_array_output_matches_sequential(typecode):
     _, spec, _ = build(MAP)
     n = 4000
     xs = array.array(typecode, [float(k) for k in range(n)])
@@ -114,15 +114,15 @@ def test_bytearray_output():
     assert bytes(env["out"]) == bytes(g["out"])
 
 
-def _spy_direct(monkeypatch):
+def _spy_slabs(monkeypatch):
     calls = []
-    real = dispatch._run_buffer_direct
+    real = dispatch._run_chunk_set
 
     def wrapper(*args, **kwargs):
         calls.append(1)
         return real(*args, **kwargs)
 
-    monkeypatch.setattr(dispatch, "_run_buffer_direct", wrapper)
+    monkeypatch.setattr(dispatch, "_run_chunk_set", wrapper)
     return calls
 
 
@@ -145,18 +145,18 @@ def test_instrumented_clauses_keep_slab_machinery(clause):
     assert art.buffer_fast_path is False
 
 
-def test_list_output_takes_direct_path_and_is_correct(monkeypatch):
-    calls = _spy_direct(monkeypatch)
+def test_list_output_uses_ordered_slabs_and_is_correct(monkeypatch):
+    calls = _spy_slabs(monkeypatch)
     _, spec, _ = build(MAP)
     n = 4000
     env = {"xs": [float(i) for i in range(n)], "ys": [0.0] * n}
     execute(spec, range(n), env, force_backend="thread")
     assert env["ys"] == golden(MAP, {"xs": [float(i) for i in range(n)], "ys": [0.0] * n})["ys"]
-    assert calls, "proven list map should use the direct-write fast path"
+    assert calls, "a fallible map must withhold later chunks on failure"
 
 
 def test_list_subclass_keeps_slab_path(monkeypatch):
-    calls = _spy_direct(monkeypatch)
+    calls = _spy_slabs(monkeypatch)
 
     class Counting(list):
         writes = 0
@@ -173,12 +173,12 @@ def test_list_subclass_keeps_slab_path(monkeypatch):
     assert (
         list(env["ys"]) == golden(MAP, {"xs": [float(i) for i in range(n)], "ys": [0.0] * n})["ys"]
     )
-    assert not calls, "list subclass must keep the transactional slab"
+    assert calls, "list subclass must keep the transactional slab"
     assert Counting.writes == n
 
 
-def test_conditional_write_list_direct_keeps_unwritten_slots(monkeypatch):
-    calls = _spy_direct(monkeypatch)
+def test_conditional_write_list_keeps_unwritten_slots(monkeypatch):
+    calls = _spy_slabs(monkeypatch)
     src = (
         "# LUCEN START calibrate=false\n"
         "for i in range(len(xs)):\n"
@@ -195,7 +195,7 @@ def test_conditional_write_list_direct_keeps_unwritten_slots(monkeypatch):
 
 
 @pytest.mark.parametrize("n", [1, 2, 7, 64, 999, 4096])
-def test_buffer_direct_across_sizes(n):
+def test_buffer_map_across_sizes(n):
     _, spec, _ = build(MAP)
     dispatch.reset_runtime_state()
     xs = array.array("d", [float(i) for i in range(n)])

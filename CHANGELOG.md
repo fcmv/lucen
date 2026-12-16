@@ -6,6 +6,21 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- The profitability gate measures thread and process scaling separately.
+  Dense maps that release the GIL can switch from processes to threads.
+  Promotion respects the thread limit and skips the completed probe prefix.
+  See [ADR 0015](docs/adr/0015-thread-scaling-is-measured-not-assumed.md).
+- Cold process dispatches include the cost of starting a pool. A successful
+  startup measurement is reusable for five minutes with the same effective
+  worker count and start method. Other configurations use the startup estimate
+  until measured. An existing pool incurs no startup charge.
+
+### Fixed
+
+- Threaded maps preserve the sequential output prefix when an iteration raises.
+
 ### Documentation
 
 - Two performance claims in the README were wrong and are corrected against

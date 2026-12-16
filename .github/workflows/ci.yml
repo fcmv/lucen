@@ -44,7 +44,7 @@ jobs:
   test:
     name: test (py${{ matrix.python }}, ${{ matrix.os }})
     needs: fast-checks
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.python == '3.9' && matrix.os == 'ubuntu-latest' && 'ubuntu-24.04' || matrix.os }}
     strategy:
       fail-fast: false
       matrix:
@@ -95,7 +95,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04-arm, macos-14]
+        os: [ubuntu-24.04-arm, macos-15]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -142,7 +142,7 @@ jobs:
           pytest -q -m "not perf" tests/unit tests/integration tests/property
 
   coverage:
-    name: coverage (>= 85%)
+    name: coverage (> 95%)
     needs: fast-checks
     runs-on: ubuntu-latest
     steps:
@@ -241,7 +241,7 @@ jobs:
   bare-install:
     name: bare install (py${{ matrix.python }}, ${{ matrix.wheel }} wheel)
     needs: fast-checks
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.python == '3.9' && 'ubuntu-24.04' || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix:
