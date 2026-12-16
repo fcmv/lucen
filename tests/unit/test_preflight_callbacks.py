@@ -108,7 +108,7 @@ def test_dotted_resolution_handles_missing_attributes_and_imports():
 
 def test_unpicklable_arguments_report_a_preflight_error():
     problem = preflight.first_chunk_picklable((lambda: None,))
-    assert problem and "pickle" in problem
+    assert problem and "<lambda>" in problem
 
 
 def test_picklable_arguments_clear_the_serialization_preflight():

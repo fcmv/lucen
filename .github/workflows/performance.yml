@@ -1,0 +1,40 @@
+name: Performance
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: performance-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  performance:
+    name: Performance gate
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      PYTHONPATH: ${{ github.workspace }}
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - name: Build the native accelerator in the checkout
+        shell: pwsh
+        run: |
+          python -m pip install --no-deps --target "$env:RUNNER_TEMP/wheel" .
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Copy-Item "$env:RUNNER_TEMP/wheel/lucen/_core*.pyd" lucen/
+          python -c "from lucen.execution import _accel; assert _accel.ACCELERATED"
+      - name: Compare routing and speed with the PR base
+        shell: pwsh
+        run: ./tools/pr-performance.ps1
