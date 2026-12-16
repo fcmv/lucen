@@ -504,3 +504,84 @@ def test_a_thread_block_that_does_not_scale_stops_parallelising(monkeypatch):
     stats = dispatch.get_block_stats()[spec.key]
     assert stats["parallel_runs"] == 0
     assert stats["sequential_runs"] == 1
+
+
+@pytest.mark.parametrize("free_threaded", [False, True])
+@pytest.mark.parametrize("calibrated", [False, True])
+@pytest.mark.parametrize("process_limit,thread_limit", [(8, 2), (2, 8)])
+def test_promotion_resizes_threads_without_replaying_the_probe(
+    monkeypatch, free_threaded, calibrated, process_limit, thread_limit
+):
+    monkeypatch.setattr(dispatch, "free_threaded", lambda: free_threaded)
+    config.set_active(
+        config.Config(
+            defaults={"pool_size": 8},
+            max_threads_per_block=thread_limit,
+            max_processes_per_block=process_limit,
+        )
+    )
+    _, spec = dense_map()
+    n = 97
+    if calibrated:
+        dispatch._memo[spec.key] = (1_000_000.0, n, 0)
+    dispatch._scaling[(spec.key, "thread")] = (0.9, 0, True)
+    probe_ranges, dispatched = [], []
+    real_probe, real_run = dispatch._probe_twin, dispatch._run_chunk_set
+
+    def probe(spec, plan, bounds, env, module_globals):
+        probe_ranges.append(bounds)
+        real_probe(spec, plan, bounds, env, module_globals)
+        return 1_000_000.0
+
+    def chunks(spec, plan, bounds, env, module_globals, gate, workers, backend, deadline, stats):
+        dispatched.append((workers, backend, bounds))
+        return real_run(
+            spec, plan, bounds, env, module_globals, gate, workers, backend, deadline, stats
+        )
+
+    monkeypatch.setattr(dispatch, "_probe_twin", probe)
+    monkeypatch.setattr(dispatch, "_run_chunk_set", chunks)
+    env = {"xs": list(range(n)), "ys": [-1] * n, "big": lambda v: v * 2 + 1}
+    execute(spec, range(n), env)
+    assert env["ys"] == [v * 2 + 1 for v in range(n)]
+    workers, backend, ranges = dispatched[0]
+    assert workers == thread_limit
+    assert backend == "thread"
+    assert len(ranges) <= thread_limit * costmodel.CHUNKS_PER_WORKER
+    covered = [i for a, b in probe_ranges + ranges for i in range(a, b)]
+    assert covered == list(range(n))
+    assert dispatch.get_block_stats()[spec.key]["workers"] == thread_limit
+
+
+def test_slice_probe_respects_the_thread_limit_before_promotion(monkeypatch):
+    monkeypatch.setattr(dispatch, "free_threaded", lambda: False)
+    config.set_active(config.Config(defaults={"pool_size": 8}, max_threads_per_block=2))
+    _, spec = dense_map()
+    n = 96
+    dispatch._memo[spec.key] = (1_000_000.0, n, 0)
+    probed = []
+
+    def fraction(spec, plan, env, module_globals, gate, t_ns, workers):
+        probed.append(workers)
+        return 0.9
+
+    monkeypatch.setattr(dispatch, "_measure_fraction", fraction)
+    env = {"xs": list(range(n)), "ys": [-1] * n, "big": lambda v: v + 1}
+    execute(spec, range(n), env)
+    assert probed == [2]
+    assert env["ys"] == [v + 1 for v in range(n)]
+
+
+def test_one_thread_cannot_run_a_multiworker_probe(monkeypatch):
+    _, spec = dense_map()
+    n = 8000
+    env = {"xs": list(range(n)), "ys": [0] * n, "big": lambda v: v + 1}
+    plan = dispatch._plan_domain(spec.artifact, range(n))
+    gate = dispatch.preflight.check(spec, env, None)
+
+    def unexpected_pool(*args):
+        raise AssertionError("single-worker probe must decline before creating a pool")
+
+    monkeypatch.setattr(dispatch, "_ensure_pool", unexpected_pool)
+    assert dispatch._measure_fraction(spec, plan, env, None, gate, 50_000.0, 1) is None
+    assert dispatch._probe_attempts(spec) == 0

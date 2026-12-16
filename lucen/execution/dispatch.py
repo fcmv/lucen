@@ -280,6 +280,7 @@ def _execute(spec, iterable, env, module_globals, force_backend, stats):
         return _run_twin(spec, plan, env, module_globals, stats)
 
     workers, n_chunks = _sizing(spec, plan.n, backend)
+    sized_backend = backend
     bounds = _bounds(plan.n, n_chunks)
     deadline = _deadline(spec)
     _apply_affinity(spec, workers)
@@ -352,7 +353,10 @@ def _execute(spec, iterable, env, module_globals, force_backend, stats):
                 and _probe_attempts(spec) < costmodel.SCALING_PROBE_RETRIES
             )
         ):
-            measured = _measure_fraction(spec, plan, env, module_globals, gate, t_ns, workers)
+            thread_workers, _ = _sizing(spec, plan.n, "thread")
+            measured = _measure_fraction(
+                spec, plan, env, module_globals, gate, t_ns, thread_workers
+            )
             if measured is not None:
                 thread_fraction = max(measured, thread_fraction or 0.0)
         if (
@@ -377,6 +381,10 @@ def _execute(spec, iterable, env, module_globals, force_backend, stats):
         ):
             backend = "thread"
             stats["promoted_to_thread"] = True
+        if backend != sized_backend:
+            workers, n_chunks = _sizing(spec, plan.n, backend)
+            bounds = _bounds(plan.n, n_chunks)
+            _apply_affinity(spec, workers)
         fraction = thread_fraction if backend == "thread" else _scaling_lookup(spec, backend)
         remaining = plan.n - probed_end
         warmup = _warmup_charge(backend, workers, _prior_runs(spec))
@@ -386,7 +394,8 @@ def _execute(spec, iterable, env, module_globals, force_backend, stats):
                 _commit_records(spec, plan, [probe_record], env, module_globals, gate)
             return _run_twin(spec, plan, env, module_globals, stats, start=probed_end)
 
-    rest = bounds[1:] if probed_end else bounds
+    # Promotion can move a chunk boundary across the completed calibration prefix.
+    rest = [(max(a, probed_end), b) for a, b in bounds if b > probed_end]
     dispatched = plan.n - probed_end
     # a dispatch that also stands its pool up is timing the pool, not the body
     pool_warm = _backend_warm(backend)
@@ -810,7 +819,7 @@ def _measure_fraction(
     (ADR 0015). Records are discarded, so the measurement only costs work.
     """
     total_ns = t_ns * plan.n
-    if total_ns < costmodel.SCALING_PROBE_MIN_WORK_NS:
+    if workers < 2 or total_ns < costmodel.SCALING_PROBE_MIN_WORK_NS:
         return None
     fanout = max(2, min(workers, os.cpu_count() or 4))
     # each worker gets a share worth dispatching to, so the reading is the body
