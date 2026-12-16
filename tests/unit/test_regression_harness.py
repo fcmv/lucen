@@ -94,6 +94,30 @@ def test_incomplete_or_empty_comparison_cannot_pass(gate):
     assert gate._report(rows, 1.0, 1.0) == 2
 
 
+def test_routing_approval_is_scoped_and_requires_a_win(gate, monkeypatch):
+    base = "d98c60941238fe56264a27c1595c3a310b6bd258"
+    monkeypatch.setenv("GITHUB_REPOSITORY", "fcmv/lucen")
+    monkeypatch.setenv("GITHUB_REF", "refs/pull/18/merge")
+    for regime in ("cold", "steady"):
+        for name, *_ in gate.WORKLOADS:
+            target = "thread" if name == "gil-releasing map" else "sequential"
+            allowed = name == "gil-releasing map" or (
+                regime == "cold" and name in ("medium map", "nested heavy")
+            )
+            rows = [(w[0], [1.0], [1.0], "process", "process") for w in gate.WORKLOADS]
+            index = next(i for i, row in enumerate(rows) if row[0] == name)
+            for timing in (0.9, 1.0, 1.01):
+                rows[index] = (name, [1.0], [timing], "process", target)
+                expected = 0 if allowed and timing < 1 else 1
+                assert gate._report(rows, 1.0, 1.0, base, regime) == expected
+    assert not gate._approved_routes("other", "cold")
+    monkeypatch.setenv("GITHUB_REF", "refs/pull/19/merge")
+    assert not gate._approved_routes(base, "cold")
+    monkeypatch.setenv("GITHUB_REF", "refs/pull/18/merge")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "other/lucen")
+    assert not gate._approved_routes(base, "steady")
+
+
 def test_complete_comparison_still_uses_existing_speed_and_drift_limits(gate):
     rows = [(w[0], [1.0], [1.0], "sequential", "sequential") for w in gate.WORKLOADS]
     assert gate._report(rows, 1.0, 1.0) == 0

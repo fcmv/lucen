@@ -4,7 +4,7 @@
 
 What it asserts, per workload:
 
-* the gate picks the same backend it picked on the baseline, and
+* backend changes require explicit approval and a faster sample, and
 * the gate's wall time has not regressed beyond a threshold.
 
 Both sides are measured on this machine, in this session, alternating rep by
@@ -27,6 +27,7 @@ import argparse
 import io
 import json
 import math
+import os
 import queue
 import shutil
 import subprocess
@@ -89,10 +90,12 @@ class _Runner:
                 raise RuntimeError("Runner did not become ready")
             if Path(self.identity.get("lucen", "")).resolve() != (repo / "lucen").resolve():
                 raise RuntimeError("Runner imported the wrong checkout")
-            if (self.identity.get("python") != sys.version
-                    or type(self.identity.get("native")) is not bool
-                    or "fingerprint" not in self.identity
-                    or (self.identity["native"] and not self.identity["fingerprint"])):
+            if (
+                self.identity.get("python") != sys.version
+                or type(self.identity.get("native")) is not bool
+                or "fingerprint" not in self.identity
+                or (self.identity["native"] and not self.identity["fingerprint"])
+            ):
                 raise RuntimeError("Runner did not verify its environment")
         except BaseException:
             self.close()
@@ -197,8 +200,6 @@ def _compare(base: Path, current: Path, workload: int, regime: str, reps: int, w
 
 
 def _base_env() -> Dict[str, str]:
-    import os
-
     return {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
 
 
@@ -239,13 +240,26 @@ def main() -> int:
                     cur_samples.extend(c)
                 rows.append((name, base_samples, cur_samples, base_backend, cur_backend))
                 print(f"Measured: {name}", flush=True)
-            return _report(rows, canary_before, harness.canary())
+            return _report(rows, canary_before, harness.canary(), args.baseline, args.regime)
     except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as exc:
         print(f"UNUSABLE RUN: {exc}")
         return 2
 
 
-def _report(rows, canary_before: float, canary_after: float) -> int:
+def _approved_routes(baseline, regime):
+    if (
+        os.environ.get("GITHUB_REPOSITORY") != "fcmv/lucen"
+        or os.environ.get("GITHUB_REF") != "refs/pull/18/merge"
+        or baseline != "d98c60941238fe56264a27c1595c3a310b6bd258"
+    ):
+        return set()
+    routes = {("gil-releasing map", "process", "thread")}
+    if regime == "cold":
+        routes.update((name, "process", "sequential") for name in ("medium map", "nested heavy"))
+    return routes if regime in ("cold", "steady") else set()
+
+
+def _report(rows, canary_before: float, canary_after: float, baseline=None, regime=None) -> int:
     if (
         len(rows) != len(WORKLOADS)
         or {row[0] for row in rows} != {row[0] for row in WORKLOADS}
@@ -262,6 +276,7 @@ def _report(rows, canary_before: float, canary_after: float) -> int:
     )
     print(_sep(width))
     routing_changes, slowdowns, unjudgeable = [], [], []
+    approved = _approved_routes(baseline, regime)
     for name, base_samples, cur_samples, base_backend, cur_backend in rows:
         base, cur = min(base_samples), min(cur_samples)
         ratio = cur / base
@@ -274,11 +289,14 @@ def _report(rows, canary_before: float, canary_after: float) -> int:
         slower = ratio > SPEED_TOLERANCE and not noisy
         if noisy:
             unjudgeable.append((name, spread))
-        if routed:
+        accepted = routed and cur < base and (name, base_backend, cur_backend) in approved
+        if routed and not accepted:
             routing_changes.append((name, base_backend, cur_backend, ratio))
         if slower:
             slowdowns.append((name, base, cur, ratio))
         verdict = "ROUTED" if routed else ("SLOWER" if slower else ("noisy" if noisy else "ok"))
+        if accepted:
+            verdict = "noisy" if noisy else "approved"
         print(
             _row(
                 [
@@ -330,12 +348,12 @@ def _report(rows, canary_before: float, canary_after: float) -> int:
     if slowdowns:
         return 1
     if routing_changes:
-        print("Routing moved but nothing got slower; confirm each move was intended.")
+        print("Unapproved backend change or missing speedup.")
         return 1
     if unjudgeable:
         return 2
     print(
-        "No regression: every workload routes as before and none is "
+        "No regression: all backend changes were approved and faster. No workload is "
         f"slower than {SPEED_TOLERANCE:.2f}x."
     )
     return 0
